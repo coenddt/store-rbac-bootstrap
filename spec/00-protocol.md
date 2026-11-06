@@ -239,10 +239,13 @@ await handle.reload();     // 变更重注入
 ]
 ```
 
-**`read` / `write` 空白名单的语义（以 core 判决为准，勿按直觉反读）**：
+**`read` / `write` 空白名单的语义（以 core `evaluate` 判决为准；两端对称）**：
 
 - `write: []` = **显式拒写**：非 `internal`、未命中 `exemptRoles` 的一切角色写路径拒绝（core `can_write_schema` 的 R2 语义）；
-- `read: []` = **等价「未配置」**：core `evaluate` 对空读清单走 `unconfiguredPolicy`（缺省 `open`），
-  即**默认仍可读**，并非「拒绝一切读」。要收紧读权限须把 `unconfiguredPolicy` 设为 `closed`，
-  或把 `read` 填成具体角色清单。
-- 因此参考定义里的 `read: []` 表达的是「读权限交给全局未配置姿态」，不是「只允许 internal 读」。
+- `read: []` = **显式拒读**：同样只放行 `internal` 与 `exemptRoles`，其余角色一律拒绝。
+  `Some([])` 与 `None`（键缺失）严格区分——**只有键缺失**才走 `unconfiguredPolicy`（缺省 `open`）；
+  写了空数组就是「不允许任何角色」，不会回落为默认开放。
+- 该语义由宿主 core 统一判决，node / py 宿主一致；字段级 `fields.*.read` 与关系级 `relations.*.read`
+  的空数组同样按「显式拒绝」处理。
+- 因此参考定义里的 `read: []` 表达的是「管理面表只允许 internal / 豁免角色读取」；若要让业务角色经公开皮读这两张表，
+  须把 `read` 填成具体角色清单（或改用具备 internal 身份的服务端通道）。

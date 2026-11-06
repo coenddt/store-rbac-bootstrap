@@ -12,6 +12,12 @@
 - node / py 两端逐位一致；`spec/00-protocol.md`、`conformance/cases.json`、`README.md` / `README.en.md`、
   `conformance/README.md` 同步改为新序列。
 
+### Fixed（文档：`read: []` 语义对齐宿主 core）
+
+- `spec/00-protocol.md` 附录 A 原写「`read: []` 等价未配置、默认仍可读」，与宿主 core 现行判决不符。
+  宿主已把 `Some([])` 与 `None` 严格区分：`read: []` = 显式拒读（仅 internal / 豁免直通），
+  仅键缺失才走 `unconfiguredPolicy`。文档按新语义修正，参考定义不变（`read: []` 即「管理面表不外放读」）。
+
 ### Added
 
 - `node/test/policy.test.js` T11：策略解析失败 ⇒ 只有 `setRbac` 一次调用，schema 零注册（失败零副作用）；
