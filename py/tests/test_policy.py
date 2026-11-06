@@ -161,3 +161,14 @@ def test_T12_reload_does_not_clear_before_failing():
     with pytest.raises(RuntimeError, match="策略非法"):
         run(handle.reload())
     assert store.calls == [("set_rbac", {"mode": "bogus"})]
+
+
+def test_reference_schema_read_is_unconfigured():
+    """参考定义：read 未配置（None）= 不限制（走 unconfigured_policy 缺省 open）；
+    write 空名单 = 显式拒写；关系读同样未配置。"""
+    from store_rbac_bootstrap import schemas
+    defs = {d["name"]: d for d in schemas()}
+    for name in ("RbacRole", "RbacGrant"):
+        assert defs[name]["read"] is None
+        assert defs[name]["write"] == []
+    assert defs["RbacGrant"]["relations"]["roleDef"]["read"] is None
