@@ -46,13 +46,13 @@ test('conformance · 非法配置抛错且零门面调用', async () => {
   }
 });
 
-test('conformance · reload 首调用为清除前置', async () => {
+test('conformance · reload 直接重跑 start（不清空旧策略）', async () => {
   const store = mockStore();
   const handle = policy.create(store, { source: sourceOf({}) });
   await handle.start();
   const before = store.calls.length;
   await handle.reload();
-  assert.deepEqual(store.calls[before], cases.reload.expected_first_call.node);
+  assert.deepEqual(store.calls.slice(before), cases.reload.expected_calls.node);
 });
 
 test('conformance · schemas() 可选参考定义（名称 / 集合 / 深拷贝）', () => {

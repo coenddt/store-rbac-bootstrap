@@ -59,13 +59,13 @@ def test_conformance_invalid_configs_raise_with_zero_calls():
         assert len(store.calls) == c["expected_call_count"], f"{name} 应零门面调用"
 
 
-def test_conformance_reload_clear_first():
+def test_conformance_reload_does_not_clear_first():
     store = MockStore()
     handle = policy.create(store, source_of({}))
     run(handle.start())
     before = len(store.calls)
     run(handle.reload())
-    assert store.calls[before] == tuple(CASES["reload"]["expected_first_call"]["py"])
+    assert [tuple(c) for c in store.calls[before:]] == [tuple(c) for c in CASES["reload"]["expected_calls"]["py"]]
 
 
 def test_conformance_schemas_optional_reference():

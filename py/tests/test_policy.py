@@ -29,10 +29,10 @@ def test_T1_full_config_strict_order():
     handle = policy.create(store, make_source(cfg))
     run(handle.start())
     assert store.calls == [
+        ("set_rbac", cfg["policy"]),
         ("set_exempt_roles", ["a"]),
         ("set_deny_write_roles", ["g"]),
         ("set_unconfigured_policy", "closed"),
-        ("set_rbac", cfg["policy"]),
     ]
 
 
@@ -41,10 +41,10 @@ def test_T2_empty_config_defaults():
     handle = policy.create(store, make_source({}))
     run(handle.start())
     assert store.calls == [
+        ("set_rbac", None),
         ("set_exempt_roles", []),
         ("set_deny_write_roles", []),
         ("set_unconfigured_policy", "open"),
-        ("set_rbac", None),
     ]
 
 
@@ -91,23 +91,27 @@ def test_T7_policy_file(tmp_path):
     handle = policy.create(store, policy.file(str(p)))
     run(handle.start())
     assert store.calls == [
+        ("set_rbac", None),
         ("set_exempt_roles", ["x"]),
         ("set_deny_write_roles", []),
         ("set_unconfigured_policy", "open"),
-        ("set_rbac", None),
     ]
     with pytest.raises(Exception):
         run(policy.file(str(p) + ".nope")())
 
 
-def test_T8_reload_clear_first():
+def test_T8_reload_does_not_clear_first():
     store = MockStore()
     handle = policy.create(store, make_source({"exemptRoles": ["a"]}))
     run(handle.start())
     before = len(store.calls)                    # 4
     run(handle.reload())
-    assert store.calls[before] == ("set_rbac", None)   # 清除前置
-    assert len(store.calls) == before + 1 + 4
+    assert [tuple(c) for c in store.calls[before:]] == [
+        ("set_rbac", None),
+        ("set_exempt_roles", ["a"]),
+        ("set_deny_write_roles", []),
+        ("set_unconfigured_policy", "open"),
+    ], "reload 只重跑 start 四步，不得出现额外的 set_rbac(None) 清除"
 
 
 def test_T9_missing_facade_raises():
@@ -128,3 +132,32 @@ def test_T9_missing_facade_raises():
 def test_T10_source_not_callable_raises():
     with pytest.raises(ValueError, match="source"):
         policy.create(MockStore(), 123)
+
+
+def test_T11_policy_parse_error_has_no_side_effects():
+    """策略解析失败 ⇒ 后续门面与 schema 注册全部未执行（start 失败零副作用）。"""
+    store = MockStore()
+    def boom(v):
+        store.calls.append(("set_rbac", v))
+        raise RuntimeError("RBAC 策略非法")
+    store.set_rbac = boom
+    handle = policy.create(store, make_source({
+        "policy": {"mode": "bogus"}, "exemptRoles": ["a"], "denyWriteRoles": ["g"],
+    }))
+    with pytest.raises(RuntimeError, match="策略非法"):
+        run(handle.start())
+    assert store.calls == [("set_rbac", {"mode": "bogus"})]
+    assert store.registered_schemas == []
+
+
+def test_T12_reload_does_not_clear_before_failing():
+    """reload 失败时不得先 set_rbac(None)：首个调用必须是新策略（旧策略由 core 保留）。"""
+    store = MockStore()
+    handle = policy.create(store, make_source({"policy": {"mode": "bogus"}, "exemptRoles": ["a"]}))
+    def boom(v):
+        store.calls.append(("set_rbac", v))
+        raise RuntimeError("RBAC 策略非法")
+    store.set_rbac = boom
+    with pytest.raises(RuntimeError, match="策略非法"):
+        run(handle.reload())
+    assert store.calls == [("set_rbac", {"mode": "bogus"})]

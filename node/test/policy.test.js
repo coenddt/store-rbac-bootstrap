@@ -9,7 +9,7 @@ const path = require('node:path');
 const { policy } = require('../src');
 const { mockStore } = require('./mock-store');
 
-test('T1 完整配置：四键齐，应用顺序固定（策略最后）', async () => {
+test('T1 完整配置：四键齐，应用顺序固定（策略最先，失败零副作用）', async () => {
   const store = mockStore();
   const cfg = {
     policy: { mode: 'overlay', roles: {}, grants: [] },
@@ -20,10 +20,10 @@ test('T1 完整配置：四键齐，应用顺序固定（策略最后）', async
   const handle = policy.create(store, { source: async () => cfg });
   await handle.start();
   assert.deepEqual(store.calls, [
+    ['setRbac', cfg.policy],
     ['setExemptRoles', ['a']],
     ['setDenyWriteRoles', ['g']],
     ['setUnconfiguredPolicy', 'closed'],
-    ['setRbac', cfg.policy],
   ]);
 });
 
@@ -32,10 +32,10 @@ test('T2 空配置 {}：走全部缺省值', async () => {
   const handle = policy.create(store, { source: async () => ({}) });
   await handle.start();
   assert.deepEqual(store.calls, [
+    ['setRbac', null],
     ['setExemptRoles', []],
     ['setDenyWriteRoles', []],
     ['setUnconfiguredPolicy', 'open'],
-    ['setRbac', null],
   ]);
 });
 
@@ -75,10 +75,10 @@ test('T7 policy.file：读本地 JSON 成功注入；文件不存在抛 Error', 
     const handle = policy.create(store, { source: policy.file(p) });
     await handle.start();
     assert.deepEqual(store.calls, [
+      ['setRbac', null],
       ['setExemptRoles', ['x']],
       ['setDenyWriteRoles', []],
       ['setUnconfiguredPolicy', 'open'],
-      ['setRbac', null],
     ]);
     await assert.rejects(() => policy.file(`${p}.nope`)());
   } finally {
@@ -86,16 +86,40 @@ test('T7 policy.file：读本地 JSON 成功注入；文件不存在抛 Error', 
   }
 });
 
-test('T8 reload：setRbac(null) 为首调用，随后重读源 + 四步重应用', async () => {
+test('T8 reload：直接重跑 start（不再先 setRbac(null)），共 4 次调用', async () => {
   const store = mockStore();
   const source = async () => ({ exemptRoles: ['a'] });
   const handle = policy.create(store, { source });
   await handle.start();
   const before = store.calls.length;               // 4
   await handle.reload();
-  assert.equal(store.calls[before][0], 'setRbac'); // 清除前置
-  assert.equal(store.calls[before][1], null);
-  assert.equal(store.calls.length, before + 1 + 4);
+  assert.equal(store.calls.length, before + 4, '不得出现额外的 setRbac(null) 清除调用');
+  assert.deepEqual(store.calls.slice(before), [
+    ['setRbac', null],
+    ['setExemptRoles', ['a']],
+    ['setDenyWriteRoles', []],
+    ['setUnconfiguredPolicy', 'open'],
+  ]);
+});
+
+test('T11 策略解析失败：start 抛错且其后三个门面零调用（无半配置）', async () => {
+  const store = mockStore();
+  store.setRbac = (v) => { store.calls.push(['setRbac', v]); throw new Error('RBAC 策略非法'); };
+  const handle = policy.create(store, {
+    source: async () => ({ policy: { mode: 'bogus' }, exemptRoles: ['a'], denyWriteRoles: ['g'] }),
+  });
+  await assert.rejects(() => handle.start(), /策略非法/);
+  assert.deepEqual(store.calls, [['setRbac', { mode: 'bogus' }]]);
+});
+
+test('T12 reload 策略失败：不清空旧策略（序列中无独立 null 清除）且抛错', async () => {
+  const store = mockStore();
+  const handle = policy.create(store, {
+    source: async () => ({ policy: { mode: 'bogus' }, exemptRoles: ['a'] }),
+  });
+  store.setRbac = (v) => { store.calls.push(['setRbac', v]); throw new Error('RBAC 策略非法'); };
+  await assert.rejects(() => handle.reload(), /策略非法/);
+  assert.deepEqual(store.calls, [['setRbac', { mode: 'bogus' }]], '首个调用必须是新策略，而不是 null');
 });
 
 test('T9 构造期：store 缺 setDenyWriteRoles → 抛 Error（消息含方法名）', () => {

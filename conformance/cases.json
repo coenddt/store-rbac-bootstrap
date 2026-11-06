@@ -21,26 +21,32 @@
         "unconfiguredPolicy": "closed"
       },
       "expected_calls": [
+        ["setRbac", { "mode": "overlay", "roles": {}, "grants": [] }],
         ["setExemptRoles", ["super_admin"]],
         ["setDenyWriteRoles", ["guest"]],
-        ["setUnconfiguredPolicy", "closed"],
-        ["setRbac", { "mode": "overlay", "roles": {}, "grants": [] }]
+        ["setUnconfiguredPolicy", "closed"]
       ]
     },
     "defaults": {
       "input": {},
       "expected_calls": [
+        ["setRbac", null],
         ["setExemptRoles", []],
         ["setDenyWriteRoles", []],
-        ["setUnconfiguredPolicy", "open"],
-        ["setRbac", null]
+        ["setUnconfiguredPolicy", "open"]
       ]
     },
     "unknown_key": { "input": { "foo": 1 }, "error_contains": "foo", "expected_call_count": 0 },
     "bad_unconfigured_policy": { "input": { "unconfiguredPolicy": "x" }, "error": true, "expected_call_count": 0 },
     "bad_exempt_roles": { "input": { "exemptRoles": "a" }, "error": true, "expected_call_count": 0 }
   },
-  "reload": { "expected_first_call": { "node": ["setRbac", null], "py": ["set_rbac", null] } },
+  "reload": {
+    "comment": "reload 不得先清空策略（解析失败会把鉴权在窗口内放开）；直接重跑 start()，共 4 条调用，首条为新策略。",
+    "expected_calls": {
+      "node": [["setRbac", null], ["setExemptRoles", []], ["setDenyWriteRoles", []], ["setUnconfiguredPolicy", "open"]],
+      "py": [["set_rbac", null], ["set_exempt_roles", []], ["set_deny_write_roles", []], ["set_unconfigured_policy", "open"]]
+    }
+  },
   "schemas": {
     "comment": "可选参考 RBAC 管理面定义（两表）+ opts.schemas 注入点；缺省不注册任何表，schema 归属上层业务。",
     "names": ["RbacRole", "RbacGrant"],
