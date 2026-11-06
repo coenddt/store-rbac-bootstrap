@@ -205,7 +205,7 @@ await handle.reload();     // 变更重注入
 [
   {
     "name": "RbacRole", "collection": "__rbac_roles", "idPrefix": "rr", "timestamps": true,
-    "read": [], "write": [],
+    "read": null, "write": [],
     "fields": {
       "_id":         { "type": "string" },
       "name":        { "type": "string" },
@@ -218,7 +218,7 @@ await handle.reload();     // 变更重注入
   },
   {
     "name": "RbacGrant", "collection": "__rbac_grants", "idPrefix": "rg", "timestamps": true,
-    "read": [], "write": [],
+    "read": null, "write": [],
     "fields": {
       "_id":         { "type": "string" },
       "role":        { "type": "string" },
@@ -230,7 +230,7 @@ await handle.reload();     // 变更重注入
       "condition":   { "type": "object" }
     },
     "relations": {
-      "roleDef": { "model": "RbacRole", "type": "one", "localField": "role", "foreignField": "name", "read": [] }
+      "roleDef": { "model": "RbacRole", "type": "one", "localField": "role", "foreignField": "name", "read": null }
     },
     "indexes": [
       { "keys": { "role": 1, "model": 1 }, "options": { "unique": true } }
@@ -243,9 +243,10 @@ await handle.reload();     // 变更重注入
 
 - `write: []` = **显式拒写**：非 `internal`、未命中 `exemptRoles` 的一切角色写路径拒绝（core `can_write_schema` 的 R2 语义）；
 - `read: []` = **显式拒读**：同样只放行 `internal` 与 `exemptRoles`，其余角色一律拒绝。
-  `Some([])` 与 `None`（键缺失）严格区分——**只有键缺失**才走 `unconfiguredPolicy`（缺省 `open`）；
+  `Some([])` 与 `None`（键缺失 / `null`）严格区分——**未配置**才走 `unconfiguredPolicy`（缺省 `open`）；
   写了空数组就是「不允许任何角色」，不会回落为默认开放。
 - 该语义由宿主 core 统一判决，node / py 宿主一致；字段级 `fields.*.read` 与关系级 `relations.*.read`
   的空数组同样按「显式拒绝」处理。
-- 因此参考定义里的 `read: []` 表达的是「管理面表只允许 internal / 豁免角色读取」；若要让业务角色经公开皮读这两张表，
-  须把 `read` 填成具体角色清单（或改用具备 internal 身份的服务端通道）。
+- **参考定义采用 `read: null`（未配置）= 不限制读**：保持旧版「默认可读」的既有行为，避免接入方升级宿主后
+  管理面表突然对普通角色不可读。需要收紧的部署由接入方自行把 `read` 填成具体角色清单。
+  参考定义里的 `write: []` 是**本意拒绝**（管理面行只由 internal 管理流程写入），保留不变。

@@ -12,7 +12,9 @@
 const RBAC_SCHEMAS = [
   {
     name: 'RbacRole', collection: '__rbac_roles', idPrefix: 'rr', timestamps: true,
-    read: [], write: [],
+    // read 未配置（null）= 不限制，走宿主 unconfiguredPolicy 缺省 open；
+    // write: [] 为显式拒写（仅 internal / 豁免角色可写），语义见 spec 附录 A。
+    read: null, write: [],
     fields: {
       _id:         { type: 'string' },
       name:        { type: 'string' },   // 角色名（与策略 roles 键一致）
@@ -25,7 +27,8 @@ const RBAC_SCHEMAS = [
   },
   {
     name: 'RbacGrant', collection: '__rbac_grants', idPrefix: 'rg', timestamps: true,
-    read: [], write: [],
+    // 同 RbacRole：读不限制、写显式拒绝（grant 表只由 internal 管理流程写入）。
+    read: null, write: [],
     fields: {
       _id:         { type: 'string' },
       role:        { type: 'string' },   // 角色名（对应 RbacRole.name）
@@ -37,7 +40,8 @@ const RBAC_SCHEMAS = [
       condition:   { type: 'object' },   // 等值标量条件（core 解析期校验）
     },
     relations: {
-      roleDef: { model: 'RbacRole', type: 'one', localField: 'role', foreignField: 'name', read: [] },
+      // 关系读不限制（未配置 = 走 unconfiguredPolicy），与主表读姿态一致。
+      roleDef: { model: 'RbacRole', type: 'one', localField: 'role', foreignField: 'name', read: null },
     },
     indexes: [
       { keys: { role: 1, model: 1 }, options: { unique: true } },

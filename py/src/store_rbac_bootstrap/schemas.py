@@ -12,7 +12,9 @@ from __future__ import annotations
 RBAC_SCHEMAS: list[dict] = [
     {
         "name": "RbacRole", "collection": "__rbac_roles", "idPrefix": "rr", "timestamps": True,
-        "read": [], "write": [],
+        # read 未配置（None）= 不限制，走宿主 unconfigured_policy 缺省 open；
+        # write: [] 为显式拒写（仅 internal / 豁免角色可写），语义见 spec 附录 A。
+        "read": None, "write": [],
         "fields": {
             "_id":         {"type": "string"},
             "name":        {"type": "string"},   # 角色名（与策略 roles 键一致）
@@ -25,7 +27,8 @@ RBAC_SCHEMAS: list[dict] = [
     },
     {
         "name": "RbacGrant", "collection": "__rbac_grants", "idPrefix": "rg", "timestamps": True,
-        "read": [], "write": [],
+        # 同 RbacRole：读不限制、写显式拒绝（grant 表只由 internal 管理流程写入）。
+        "read": None, "write": [],
         "fields": {
             "_id":         {"type": "string"},
             "role":        {"type": "string"},   # 角色名（对应 RbacRole.name）
@@ -37,7 +40,8 @@ RBAC_SCHEMAS: list[dict] = [
             "condition":   {"type": "object"},   # 等值标量条件（core 解析期校验）
         },
         "relations": {
-            "roleDef": {"model": "RbacRole", "type": "one", "localField": "role", "foreignField": "name", "read": []},
+            # 关系读不限制（未配置 = 走 unconfigured_policy），与主表读姿态一致。
+            "roleDef": {"model": "RbacRole", "type": "one", "localField": "role", "foreignField": "name", "read": None},
         },
         "indexes": [
             {"keys": {"role": 1, "model": 1}, "options": {"unique": True}},
