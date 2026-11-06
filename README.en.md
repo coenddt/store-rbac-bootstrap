@@ -52,9 +52,9 @@ Both are version **0.2.3** and implement the same protocol from [`spec/00-protoc
 1. Read the config from the chosen source (`file`, `url`, `db`, or your own function). A read failure propagates unchanged.
 2. Validate the envelope. Exactly four top-level keys are allowed; an unknown key, a non-array `exemptRoles`, or an `unconfiguredPolicy` outside `"open"` / `"closed"` throws **before any facade call** — so a bad config can never leave a half-applied state.
 3. Register the effective `schemas` set with the synchronous, idempotent `has` / `register` pair. The default is `[]`, which registers nothing.
-4. Apply the four facades in strict order, with `setRbac` last so the policy takes effect only after the surrounding lists are in place.
+4. Apply `setRbac` first (the only step that can throw during core parsing of the policy content), then the three list facades — a failure leaves the remaining steps untouched, so no half-applied state.
 
-`reload()` calls `setRbac(null)` first — an explicit clear, so no stale grant survives — then reruns the whole sequence. The call is idempotent: with the reference schemas injected, the first `start()` reports `{ registered: ['RbacRole', 'RbacGrant'], skipped: [] }` and a second reports `{ registered: [], skipped: ['RbacRole', 'RbacGrant'] }`. The plugin ships no watcher and no timer: when to reload is your decision.
+`reload()` does **not** clear-then-reinject. It simply reruns `start()`: `setRbac` parses the new policy and only swaps in on success, so a failed reload keeps the old policy — it can never open up authorization. The call is idempotent: with the reference schemas injected, the first `start()` reports `{ registered: ['RbacRole', 'RbacGrant'], skipped: [] }` and a second reports `{ registered: [], skipped: ['RbacRole', 'RbacGrant'] }`. The plugin ships no watcher and no timer: when to reload is your decision.
 
 Ownership of schemas is decoupled. The package ships **no authoritative RBAC schema** and no business schemas. `policy.schemas()` returns two *reference* definitions — `RbacRole` (`__rbac_roles`) and `RbacGrant` (`__rbac_grants`) — deep-copied on each call. They are used only if you inject them, and only to `register` definitions, never to build tables.
 

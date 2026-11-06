@@ -91,19 +91,19 @@ await handle.reload();     // 变更重注入
 
 1. `config = await source()` —— 读取失败**原样上抛**（不捕获、不静默跳过）；
 2. 校验 `config`：必须是普通对象；未知顶层键 → `Error`（消息列出未知键）；各字段按「配置形状」类型 / 取值校验 → 任一不符即 `Error`（**此时零门面调用**）；
-3. 注册 `opts.schemas` 生效集（`has` / `register` **同步**调用，无 `await`；缺省 `[]` → 本步空转）：
+3. `await store.setRbac(config.policy ?? null)` —— 策略**最先**生效。四步门面中只有它会因配置内容非法在 core 解析期抛错（core 先解析、成功才替换，失败保留旧策略）；前置 ⇒ 失败时后续步骤零执行，不留半配置；
+4. 注册 `opts.schemas` 生效集（`has` / `register` **同步**调用，无 `await`；缺省 `[]` → 本步空转）：
    `for (const defn of schemas) { store.has(defn.name) ? skipped.push(defn.name) : (store.register(defn), registered.push(defn.name)) }`；
-4. 应用（严格顺序）：
+5. 应用其余三项（严格顺序，纯赋值）：
    1. `await store.setExemptRoles(config.exemptRoles ?? [])`
    2. `await store.setDenyWriteRoles(config.denyWriteRoles ?? [])`
    3. `await store.setUnconfiguredPolicy(config.unconfiguredPolicy ?? 'open')`
-   4. `await store.setRbac(config.policy ?? null)` —— 策略**最后**生效
-5. 返回 `{ registered: string[], skipped: string[] }`（可观测，禁静默）。
+6. 返回 `{ registered: string[], skipped: string[] }`（可观测，禁静默）。
 
 ### `reload()` 固定序列
 
-1. `await store.setRbac(null)` —— 先清除（等价「`setRbac(null)` + 重注入」）；
-2. 重跑 `start()` 的 1–4（重读源 + 重校验 + 幂等重注册 schema + 按序重应用）。
+1. **不得**先 `setRbac(null)`：策略解析失败时，空策略会让鉴权在窗口内放开（安全缺陷）；
+2. `setRbac` 由 core 先解析、成功才替换，失败保留旧策略 ⇒ 直接重跑 `start()`（重读源 + 重校验 + 幂等重注册 schema + 按序重应用）即原子替换。
 
 ### 构造期校验
 
@@ -238,3 +238,11 @@ await handle.reload();     // 变更重注入
   }
 ]
 ```
+
+**`read` / `write` 空白名单的语义（以 core 判决为准，勿按直觉反读）**：
+
+- `write: []` = **显式拒写**：非 `internal`、未命中 `exemptRoles` 的一切角色写路径拒绝（core `can_write_schema` 的 R2 语义）；
+- `read: []` = **等价「未配置」**：core `evaluate` 对空读清单走 `unconfiguredPolicy`（缺省 `open`），
+  即**默认仍可读**，并非「拒绝一切读」。要收紧读权限须把 `unconfiguredPolicy` 设为 `closed`，
+  或把 `read` 填成具体角色清单。
+- 因此参考定义里的 `read: []` 表达的是「读权限交给全局未配置姿态」，不是「只允许 internal 读」。

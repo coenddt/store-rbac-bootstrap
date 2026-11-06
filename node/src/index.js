@@ -94,6 +94,10 @@ function create(store, opts) {
   async function start() {
     const config = await opts.source();      // 读取失败原样上抛（不吞错）
     validate(config);                        // 校验先于应用（此时零门面调用）
+    // 策略最先应用：四步里只有 setRbac 会因「配置内容非法」在 core 解析期抛错
+    // （core 先解析、成功才替换，失败保留旧策略）。放在 schema 注册与其余门面之前
+    // ⇒ 解析失败时零副作用，不存在「半配置」。
+    await store.setRbac(config.policy ?? null);                      // ① 策略（唯一易失败项）
     const registered = [];
     const skipped = [];
     for (const defn of effectiveSchemas) {
@@ -104,15 +108,15 @@ function create(store, opts) {
         registered.push(defn.name);
       }
     }
-    await store.setExemptRoles(config.exemptRoles ?? []);            // ① 角色清单
-    await store.setDenyWriteRoles(config.denyWriteRoles ?? []);      // ② 拒写清单
-    await store.setUnconfiguredPolicy(config.unconfiguredPolicy ?? 'open'); // ③ 未配置姿态
-    await store.setRbac(config.policy ?? null);                      // ④ 策略最后生效（core 解析期 fail-fast，不捕获）
+    await store.setExemptRoles(config.exemptRoles ?? []);            // ② 角色清单（纯赋值）
+    await store.setDenyWriteRoles(config.denyWriteRoles ?? []);      // ③ 拒写清单（纯赋值）
+    await store.setUnconfiguredPolicy(config.unconfiguredPolicy ?? 'open'); // ④ 未配置姿态（纯赋值）
     return { registered, skipped };
   }
 
   async function reload() {
-    await store.setRbac(null);               // 先清除，再重注入
+    // 禁止先 setRbac(null)：新策略解析失败时，空策略会让鉴权在窗口内放开。
+    // setRbac 由 core 先解析、成功才替换，失败保留旧策略；直接重跑 start() 即可原子替换。
     return start();
   }
 

@@ -75,6 +75,10 @@ class _Handle:
     async def start(self):
         config = await self._source()              # 读取失败原样上抛（不吞错）
         _validate(config)                          # 校验先于应用（此时零门面调用）
+        # 策略最先应用：四步里只有 set_rbac 会因「配置内容非法」在 core 解析期抛错
+        # （core 先解析、成功才替换，失败保留旧策略）。放在 schema 注册与其余门面之前
+        # ⇒ 解析失败时零副作用，不存在「半配置」。
+        await _call(self._store.set_rbac, config.get("policy", None))   # ① 策略（唯一易失败项）
         registered = []
         skipped = []
         for defn in self._schemas:
@@ -83,14 +87,14 @@ class _Handle:
             else:
                 self._store.register(defn)         # register 为同步门面，幂等
                 registered.append(defn["name"])
-        await _call(self._store.set_exempt_roles, config.get("exemptRoles", []))
-        await _call(self._store.set_deny_write_roles, config.get("denyWriteRoles", []))
-        await _call(self._store.set_unconfigured_policy, config.get("unconfiguredPolicy", "open"))
-        await _call(self._store.set_rbac, config.get("policy", None))   # 策略最后生效
+        await _call(self._store.set_exempt_roles, config.get("exemptRoles", []))          # ② 角色清单
+        await _call(self._store.set_deny_write_roles, config.get("denyWriteRoles", []))   # ③ 拒写清单
+        await _call(self._store.set_unconfigured_policy, config.get("unconfiguredPolicy", "open"))  # ④ 未配置姿态
         return {"registered": registered, "skipped": skipped}
 
     async def reload(self):
-        await _call(self._store.set_rbac, None)    # 先清除，再重注入
+        # 禁止先 set_rbac(None)：新策略解析失败时，空策略会让鉴权在窗口内放开。
+        # set_rbac 由 core 先解析、成功才替换，失败保留旧策略；直接重跑 start() 即可原子替换。
         return await self.start()
 
 

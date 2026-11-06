@@ -52,9 +52,9 @@
 1. 从选定的来源读配置（`file`、`url`、`db`，或你自己的函数）。读取失败原样传播。
 2. 校验信封。顶层只允许四个键；未知键、非数组的 `exemptRoles`、或不在 `"open"` / `"closed"` 之内的 `unconfiguredPolicy`，都会在**任何门面调用之前**抛错 —— 坏配置不可能留下半应用状态。
 3. 用同步且幂等的 `has` / `register` 注册生效的 `schemas` 集合。默认 `[]`，什么都不注册。
-4. 按严格顺序应用四个门面，`setRbac` 放最后，让策略只有在周边清单就位后才生效。
+4. 先应用 `setRbac`（唯一会因配置内容非法在 core 解析期抛错的步骤），再应用其余三个清单门面 —— 失败时后续步骤零执行，不留半配置。
 
-`reload()` 先调 `setRbac(null)` —— 显式清除，不让陈旧授权幸存 —— 再重跑整段序列。调用是幂等的：注入参考 schema 时，第一次 `start()` 报 `{ registered: ['RbacRole', 'RbacGrant'], skipped: [] }`，第二次报 `{ registered: [], skipped: ['RbacRole', 'RbacGrant'] }`。插件不带 watcher，也不带定时器：何时 reload 由你决定。
+`reload()` 不做「先清空再重注入」，而是直接重跑 `start()`：`setRbac` 由 core 先解析、成功才替换，解析失败时旧策略保留——因此重载失败不会把鉴权放开。调用是幂等的：注入参考 schema 时，第一次 `start()` 报 `{ registered: ['RbacRole', 'RbacGrant'], skipped: [] }`，第二次报 `{ registered: [], skipped: ['RbacRole', 'RbacGrant'] }`。插件不带 watcher，也不带定时器：何时 reload 由你决定。
 
 schema 归属是解耦的。本包**不提供权威 RBAC schema**，也不提供业务 schema。`policy.schemas()` 返回两份*参考*定义 —— `RbacRole`（`__rbac_roles`）与 `RbacGrant`（`__rbac_grants`）—— 每次调用深拷贝。只有你注入时才用得上，且只用于 `register` 定义，从不用于建表。
 

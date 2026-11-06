@@ -16,7 +16,7 @@
 | `skins.excluded` | 首期排除的 5 条（`皮:端` 枚举），供机器核对首期范围不漂移 |
 | `config.full` / `config.defaults` | 引导配置输入 → 期望门面调用序列（逐位相等） |
 | `config.unknown_key` / `bad_*` | 非法配置 → 期望抛错（`error_contains` 有则断言消息）+ 零门面调用（`expected_call_count`） |
-| `reload.expected_first_call` | `reload()` 首调用（清除前置），`{node, py}` 各分支 |
+| `reload.expected_calls` | `reload()` 的完整调用序列（直接重跑 `start()`，共 4 条，首条为新策略），`{node, py}` 各分支 |
 | `identity.null_clear` | 三解码器在空 bag 下须严格返回 `null` / `None` |
 | `identity.jwt_payload` / `jwt_roles_default` | token claims → 期望 `{userId, roles}`（`roles` 缺省 `[]`） |
 | `identity.invalid.error_class` | 无效凭证的错误类（`Error` / `ValueError`），且不得为宿主权限类 |
