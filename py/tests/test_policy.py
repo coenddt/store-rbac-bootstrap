@@ -172,3 +172,27 @@ def test_reference_schema_read_is_unconfigured():
         assert defs[name]["read"] is None
         assert defs[name]["write"] == []
     assert defs["RbacGrant"]["relations"]["roleDef"]["read"] is None
+
+
+def test_schema_register_partial_failure_reports_registered():
+    """宿主无 unregister：注册非原子，失败时必须回传已注册清单（不静默留半配置）。"""
+    from store_rbac_bootstrap import schemas as ref_schemas
+
+    store = MockStore()
+    handle = policy.create(
+        store,
+        make_source({"policy": {"mode": "overlay", "roles": {}, "grants": []}}),
+        ref_schemas(),
+    )
+    original = store.register
+    state = {"n": 0}
+
+    def register(defn):
+        state["n"] += 1
+        if state["n"] == 2:
+            raise RuntimeError("注入失败")
+        original(defn)
+
+    store.register = register
+    with pytest.raises(ValueError, match=r"已注册: \[RbacRole\]"):
+        run(handle.start())

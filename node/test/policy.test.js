@@ -131,3 +131,25 @@ test('T9 构造期：store 缺 setDenyWriteRoles → 抛 Error（消息含方法
 test('T10 构造期：opts.source 非函数 → 抛 Error', () => {
   assert.throws(() => policy.create(mockStore(), { source: 123 }), /source/);
 });
+
+test('T11 start() schema 注册中途失败：错误带已注册清单（非原子取证）', async () => {
+  const store = mockStore();
+  const handle = policy.create(store, {
+    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
+    schemas: policy.schemas(),
+  });
+  const original = store.register.bind(store);
+  let calls = 0;
+  store.register = (defn) => {
+    calls += 1;
+    if (calls === 2) throw new Error('注入失败');
+    return original(defn);
+  };
+  await assert.rejects(() => handle.start(), (e) => {
+    assert.equal(e.code, 'SCHEMA_REGISTER_FAILED');
+    // 宿主无 unregister：第一张表已注册并保留，错误必须把清单交回调用方
+    assert.deepEqual(e.registered, ['RbacRole']);
+    assert.match(e.message, /已注册: \[RbacRole\]/);
+    return true;
+  });
+});
