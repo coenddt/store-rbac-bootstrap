@@ -57,6 +57,32 @@ function schemas() {
   return RBAC_SCHEMAS.map((defn) => JSON.parse(JSON.stringify(defn)));
 }
 
+/**
+ * 注册门面：优先单次 `registerBatch`（宿主批量本身原子，失败零副作用）；
+ * 旧宿主无批量门面时回落逐条 `register`，由调用方用 `unregister` 补偿。
+ */
+function registerAll(store, defns) {
+  if (typeof store.registerBatch === 'function') {
+    store.registerBatch(defns.map((defn) => ({ defn, location: null })));
+    return;
+  }
+  for (const defn of defns) store.register(defn);
+}
+
+/** 回滚补偿：整份清单重放 `unregister`（未知 schema 幂等成功）；返回补偿后仍残留的名字 */
+function rollbackRegistered(store, names) {
+  if (typeof store.unregister !== 'function') return names.slice();
+  const residual = [];
+  for (const name of names) {
+    try {
+      store.unregister(name);
+    } catch (e) {
+      residual.push(name);
+    }
+  }
+  return residual;
+}
+
 /** 构造引导句柄；构造期校验 store 门面齐备 + source 为函数 */
 function create(store, opts) {
   if (!store || typeof store !== 'object') throw new Error('policy.create 需要 store 实例');
@@ -86,8 +112,9 @@ function create(store, opts) {
   }
   // 条件化门面校验：仅当有 schema 需要注册时才要求宿主门面（向后兼容旧 store）
   if (effectiveSchemas.length > 0) {
-    for (const name of ['has', 'register']) {
-      if (typeof store[name] !== 'function') throw new Error(`store 缺少门面方法: ${name}`);
+    if (typeof store.has !== 'function') throw new Error('store 缺少门面方法: has');
+    if (typeof store.register !== 'function' && typeof store.registerBatch !== 'function') {
+      throw new Error('store 缺少门面方法: register 或 registerBatch');
     }
   }
 
@@ -98,32 +125,33 @@ function create(store, opts) {
     // （core 先解析、成功才替换，失败保留旧策略）。放在 schema 注册与其余门面之前
     // ⇒ 解析失败时零副作用，不存在「半配置」。
     await store.setRbac(config.policy ?? null);                      // ① 策略（唯一易失败项）
-    const registered = [];
+    const pending = [];
     const skipped = [];
     for (const defn of effectiveSchemas) {
-      if (store.has(defn.name)) {            // has 为同步门面
-        skipped.push(defn.name);
-      } else {
-        try {
-          store.register(defn);              // register 为同步门面，幂等
-        } catch (e) {
-          // 宿主无 unregister：schema 注册非原子，失败时前面已注册的表会保留。
-          // 错误里带已注册清单，调用方据此清理或重建，避免静默留下半配置。
-          const err = new Error(
-            `schema 注册失败: ${defn.name}（已注册: [${registered.join(', ')}]）: ${e.message}`,
-          );
-          err.code = 'SCHEMA_REGISTER_FAILED';
-          err.registered = registered.slice();
-          err.cause = e;
-          throw err;
-        }
-        registered.push(defn.name);
+      if (store.has(defn.name)) skipped.push(defn.name);  // has 为同步门面
+      else pending.push(defn);
+    }
+    const attempted = pending.map((defn) => defn.name);
+    if (pending.length) {
+      try {
+        registerAll(store, pending);        // 批量原子；旧宿主逐条（需补偿）
+      } catch (e) {
+        // 注册失败后按整份清单补偿（unregister 对未知 schema 幂等），不静默留下半配置。
+        const residual = rollbackRegistered(store, attempted);
+        const err = new Error(
+          `schema 注册失败: [${attempted.join(', ')}]（残留: [${residual.join(', ')}]）: ${e.message}`,
+        );
+        err.code = 'SCHEMA_REGISTER_FAILED';
+        err.registered = residual;
+        err.attempted = attempted.slice();
+        err.cause = e;
+        throw err;
       }
     }
     await store.setExemptRoles(config.exemptRoles ?? []);            // ② 角色清单（纯赋值）
     await store.setDenyWriteRoles(config.denyWriteRoles ?? []);      // ③ 拒写清单（纯赋值）
     await store.setUnconfiguredPolicy(config.unconfiguredPolicy ?? 'open'); // ④ 未配置姿态（纯赋值）
-    return { registered, skipped };
+    return { registered: attempted, skipped };
   }
 
   async function reload() {

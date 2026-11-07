@@ -79,25 +79,32 @@ class _Handle:
         # （core 先解析、成功才替换，失败保留旧策略）。放在 schema 注册与其余门面之前
         # ⇒ 解析失败时零副作用，不存在「半配置」。
         await _call(self._store.set_rbac, config.get("policy", None))   # ① 策略（唯一易失败项）
-        registered = []
+        pending = []
         skipped = []
         for defn in self._schemas:
             if self._store.has(defn["name"]):      # has 为同步门面
                 skipped.append(defn["name"])
             else:
-                try:
-                    self._store.register(defn)         # register 为同步门面，幂等
-                except Exception as e:
-                    # 宿主无 unregister：schema 注册非原子，失败时前面已注册的表会保留。
-                    # 错误里带已注册清单，调用方据此清理或重建，避免静默留下半配置。
-                    raise ValueError(
-                        f"schema 注册失败: {defn['name']}（已注册: [{', '.join(registered)}]）: {e}"
-                    ) from e
-                registered.append(defn["name"])
+                pending.append(defn)
+        attempted = [defn["name"] for defn in pending]
+        if pending:
+            try:
+                _register_all(self._store, pending)   # 批量原子；旧宿主逐条（需补偿）
+            except Exception as e:
+                # 注册失败后按整份清单补偿（unregister 对未知 schema 幂等），不静默留下半配置。
+                residual = _rollback_registered(self._store, attempted)
+                err = ValueError(
+                    f"schema 注册失败: [{', '.join(attempted)}]"
+                    f"（残留: [{', '.join(residual)}]）: {e}"
+                )
+                err.code = "SCHEMA_REGISTER_FAILED"
+                err.registered = residual
+                err.attempted = list(attempted)
+                raise err from e
         await _call(self._store.set_exempt_roles, config.get("exemptRoles", []))          # ② 角色清单
         await _call(self._store.set_deny_write_roles, config.get("denyWriteRoles", []))   # ③ 拒写清单
         await _call(self._store.set_unconfigured_policy, config.get("unconfiguredPolicy", "open"))  # ④ 未配置姿态
-        return {"registered": registered, "skipped": skipped}
+        return {"registered": attempted, "skipped": skipped}
 
     async def reload(self):
         # 禁止先 set_rbac(None)：新策略解析失败时，空策略会让鉴权在窗口内放开。
@@ -108,6 +115,30 @@ class _Handle:
 def schemas():
     """内置「可选参考」RBAC 管理面定义（两表，深拷贝）——库不据此强制注册，schema 归属上层业务。"""
     return copy.deepcopy(RBAC_SCHEMAS)
+
+
+def _register_all(store, defns):
+    """优先单次 register_batch（宿主批量本身原子）；旧宿主回落逐条 register，由调用方补偿。"""
+    batch = getattr(store, "register_batch", None)
+    if callable(batch):
+        batch([{"defn": defn, "location": None} for defn in defns])
+        return
+    for defn in defns:
+        store.register(defn)
+
+
+def _rollback_registered(store, names):
+    """整份清单重放 unregister（未知 schema 幂等成功）；返回补偿后仍残留的名字。"""
+    fn = getattr(store, "unregister", None)
+    if not callable(fn):
+        return list(names)
+    residual = []
+    for name in names:
+        try:
+            fn(name)
+        except Exception:  # noqa: BLE001 — 补偿失败必须如实返回残留，不吞成成功
+            residual.append(name)
+    return residual
 
 
 def create(store, source, schemas=None):
@@ -135,9 +166,12 @@ def create(store, source, schemas=None):
         raise ValueError("policy.create: schemas 须为数组、null 或 false")
     # 条件化门面校验：仅当有 schema 需要注册时才要求宿主门面（向后兼容旧 store）
     if len(effective_schemas) > 0:
-        for name in ("has", "register"):
-            if not callable(getattr(store, name, None)):
-                raise ValueError(f"store 缺少门面方法: {name}")
+        if not callable(getattr(store, "has", None)):
+            raise ValueError("store 缺少门面方法: has")
+        if not callable(getattr(store, "register", None)) and not callable(
+            getattr(store, "register_batch", None)
+        ):
+            raise ValueError("store 缺少门面方法: register 或 register_batch")
 
     return _Handle(store, source, effective_schemas)
 
