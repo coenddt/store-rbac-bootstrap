@@ -23,6 +23,15 @@
   `policy.start()` 注册参考 schema 后，普通角色可读两表；对照 `read: []` 仍被拒。
   py 侧补结构断言 `test_reference_schema_read_is_unconfigured`。
 
+### Added（schema 注册失败可恢复信息）
+
+- **`start()` 的 schema 注册循环加失败包装（node / py 两端）**：宿主无 `unregister`，注册非原子，
+  中途失败时前面已注册的表会留在宿主里。现在抛出的错误带 `code = 'SCHEMA_REGISTER_FAILED'`（node）
+  与「已注册: [...]」清单（两端消息一致），调用方可据清单清理或重建，不再只看到一句原始错误。
+  py 端以 `ValueError` 包装并 `raise ... from e` 保留原始 cause。
+- 新增用例：node `policy.test.js` T11（已注册清单 + 错误码）、`capability.test.js` C21；py 对应
+  `test_schema_register_partial_failure_reports_registered`。
+
 ### Added
 
 - `node/test/policy.test.js` T11：策略解析失败 ⇒ 只有 `setRbac` 一次调用，schema 零注册（失败零副作用）；
