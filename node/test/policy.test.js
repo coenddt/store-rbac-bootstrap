@@ -132,7 +132,7 @@ test('T10 构造期：opts.source 非函数 → 抛 Error', () => {
   assert.throws(() => policy.create(mockStore(), { source: 123 }), /source/);
 });
 
-test('T11 start() schema 注册中途失败：错误带已注册清单（非原子取证）', async () => {
+test('T11 旧宿主（无 registerBatch/unregister）：中途失败整份残留（改前失败取证）', async () => {
   const store = mockStore();
   const handle = policy.create(store, {
     source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
@@ -147,9 +147,75 @@ test('T11 start() schema 注册中途失败：错误带已注册清单（非原�
   };
   await assert.rejects(() => handle.start(), (e) => {
     assert.equal(e.code, 'SCHEMA_REGISTER_FAILED');
-    // 宿主无 unregister：第一张表已注册并保留，错误必须把清单交回调用方
-    assert.deepEqual(e.registered, ['RbacRole']);
-    assert.match(e.message, /已注册: \[RbacRole\]/);
+    // 旧宿主没有 unregister：第二张失败，第一张已注册且无法回滚 ⇒ 整份清单如实报为残留
+    assert.deepEqual(e.attempted, ['RbacRole', 'RbacGrant']);
+    assert.deepEqual(e.registered, ['RbacRole', 'RbacGrant']);
+    assert.match(e.message, /残留: \[RbacRole, RbacGrant\]/);
     return true;
   });
+  assert.deepEqual([store.has('RbacRole'), store.has('RbacGrant')], [true, false]);
+});
+
+test('T13 新宿主：单次 registerBatch 原子注册，顺序在策略之后、清单与预期一致', async () => {
+  const store = mockStore({ batch: true, unregister: true });
+  const handle = policy.create(store, {
+    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
+    schemas: policy.schemas(),
+  });
+  const result = await handle.start();
+  assert.deepEqual(result, { registered: ['RbacRole', 'RbacGrant'], skipped: [] });
+  const batchCalls = store.calls.filter((c) => c[0] === 'registerBatch');
+  assert.deepEqual(batchCalls, [['registerBatch', ['RbacRole', 'RbacGrant']]]);
+  const batchAt = store.calls.findIndex((c) => c[0] === 'registerBatch');
+  const exemptAt = store.calls.findIndex((c) => c[0] === 'setExemptRoles');
+  assert.ok(batchAt > 0 && batchAt < exemptAt, '批量注册必须在策略之后、后续门面之前');
+  assert.deepEqual([store.has('RbacRole'), store.has('RbacGrant')], [true, true]);
+});
+
+test('T14 批量失败：整份清单补偿后零残留，同一 store 可直接重放成功', async () => {
+  const store = mockStore({ batch: true, unregister: true, failBatch: true });
+  const handle = policy.create(store, {
+    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
+    schemas: policy.schemas(),
+  });
+  await assert.rejects(() => handle.start(), (e) => {
+    assert.equal(e.code, 'SCHEMA_REGISTER_FAILED');
+    assert.deepEqual(e.attempted, ['RbacRole', 'RbacGrant']);
+    assert.deepEqual(e.registered, [], '补偿成功时残留必须为空');
+    assert.match(e.message, /残留: \[\]/);
+    return true;
+  });
+  assert.deepEqual(
+    store.calls.filter((c) => c[0] === 'unregister').map((c) => c[1]),
+    ['RbacRole', 'RbacGrant'],
+  );
+  assert.deepEqual([store.has('RbacRole'), store.has('RbacGrant')], [false, false]);
+
+  // 幂等重放：已补偿的名字再次注销不报错；同一 store 再 start 成功
+  assert.doesNotThrow(() => store.unregister('RbacRole'));
+  const result = await handle.start();
+  assert.deepEqual(result, { registered: ['RbacRole', 'RbacGrant'], skipped: [] });
+  assert.deepEqual([store.has('RbacRole'), store.has('RbacGrant')], [true, true]);
+});
+
+test('T15 补偿失败：不伪装成功，残留清单如实返回', async () => {
+  const store = mockStore({ batch: true, unregister: true, failBatch: true, failUnregister: true });
+  const handle = policy.create(store, {
+    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
+    schemas: policy.schemas(),
+  });
+  await assert.rejects(() => handle.start(), (e) => {
+    assert.deepEqual(e.registered, ['RbacRole', 'RbacGrant']);
+    assert.match(e.message, /残留: \[RbacRole, RbacGrant\]/);
+    return true;
+  });
+});
+
+test('T16 构造期：宿主只提供 registerBatch 也可创建（门面放宽）', () => {
+  const store = mockStore({ batch: true });
+  delete store.register;
+  assert.doesNotThrow(() => policy.create(store, {
+    source: async () => ({}),
+    schemas: policy.schemas(),
+  }));
 });
