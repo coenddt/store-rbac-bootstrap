@@ -6,7 +6,7 @@
 ![npm](https://img.shields.io/npm/v/store-rbac-bootstrap-node.svg)
 ![PyPI](https://img.shields.io/pypi/v/store-rbac-bootstrap-py.svg)
 
-- Two isomorphic runtimes at **0.2.3**: `store-rbac-bootstrap-node` and `store-rbac-bootstrap-py`.
+- Two isomorphic runtimes at target **0.2.4** (shipping in this batch): `store-rbac-bootstrap-node` and `store-rbac-bootstrap-py`.
 - Four host facades, three skins, six context hooks — no per-skin authorization code.
 - The policy is carried verbatim to rust-store; this package never reads or interprets it.
 
@@ -24,7 +24,7 @@ This repository removes the duplication at the edge — and nowhere else. It ins
 
 Two mappings, deliberately nothing more:
 
-1. **Policy bootstrap** — read one JSON config, validate it, then call the host store's *existing* RBAC facades in a fixed order: `setExemptRoles`, `setDenyWriteRoles`, `setUnconfiguredPolicy`, and `setRbac` last. Optionally register schema definitions supplied by the integrator; no DDL is triggered.
+1. **Policy bootstrap** — read one JSON config, validate it, then call the host store's *existing* RBAC facades in a fixed order: `setRbac` first, then `setExemptRoles`, `setDenyWriteRoles`, and `setUnconfiguredPolicy`. Optionally register schema definitions supplied by the integrator; no DDL is triggered.
 2. **Identity adaptation** — decode JWT, API key, or cookie session into `{userId, roles}`, then wrap that decoder in the exact hook signature each skin expects.
 
 | It does | It refuses to do |
@@ -41,7 +41,7 @@ Two mappings, deliberately nothing more:
 | Node | `store-rbac-bootstrap-node` | `npm i store-rbac-bootstrap-node` | `require('store-rbac-bootstrap-node')` | Node >= 18 |
 | Python | `store-rbac-bootstrap-py` | `pip install store-rbac-bootstrap-py` | `import store_rbac_bootstrap` | Python >= 3.10 |
 
-Both are version **0.2.3** and implement the same protocol from [`spec/00-protocol.md`](./spec/00-protocol.md). Own dependencies are only `jsonwebtoken ^9` (Node) and `PyJWT >= 2.8` (Python). The host store is declared as an **optional peer** (`nodejs-store >= 3.0.0` / `py-store >= 3.0.0`) — there is no runtime dependency on it, because the integrator passes the store instance in.
+Both target version **0.2.4** (shipping in this batch) and implement the same protocol from [`spec/00-protocol.md`](./spec/00-protocol.md). Own dependencies are only `jsonwebtoken ^9` (Node) and `PyJWT >= 2.8` (Python). The host store is declared as an **optional peer** (`nodejs-store >= 3.0.0` / `py-store >= 3.0.0`) — there is no runtime dependency on it, because the integrator passes the store instance in.
 
 ## Key mechanisms
 
@@ -51,14 +51,181 @@ Both are version **0.2.3** and implement the same protocol from [`spec/00-protoc
 
 1. Read the config from the chosen source (`file`, `url`, `db`, or your own function). A read failure propagates unchanged.
 2. Validate the envelope. Exactly four top-level keys are allowed; an unknown key, a non-array `exemptRoles`, or an `unconfiguredPolicy` outside `"open"` / `"closed"` throws **before any facade call** — so a bad config can never leave a half-applied state.
-3. Register the effective `schemas` set with the synchronous, idempotent `has` / `register` pair. The default is `[]`, which registers nothing.
+3. Filter out schemas the host already has with the synchronous `has`, then register the effective `schemas` set — a single `registerBatch` when the host offers it, otherwise per-item `register`, with `unregister` compensation over the whole attempted list on failure (see "2. Atomic registration and rollback" below). The default is `[]`, which registers nothing.
 4. Apply `setRbac` first (the only step that can throw during core parsing of the policy content), then the three list facades — a failure leaves the remaining steps untouched, so no half-applied state.
 
 `reload()` does **not** clear-then-reinject. It simply reruns `start()`: `setRbac` parses the new policy and only swaps in on success, so a failed reload keeps the old policy — it can never open up authorization. The call is idempotent: with the reference schemas injected, the first `start()` reports `{ registered: ['RbacRole', 'RbacGrant'], skipped: [] }` and a second reports `{ registered: [], skipped: ['RbacRole', 'RbacGrant'] }`. The plugin ships no watcher and no timer: when to reload is your decision.
 
 Ownership of schemas is decoupled. The package ships **no authoritative RBAC schema** and no business schemas. `policy.schemas()` returns two *reference* definitions — `RbacRole` (`__rbac_roles`) and `RbacGrant` (`__rbac_grants`) — deep-copied on each call. They are used only if you inject them, and only to `register` definitions, never to build tables.
 
-### 2. Adapt identity: one bag, two layers, six signatures
+### 2. Atomic registration and rollback
+
+Schema registration relies on two **optional** host facades: `registerBatch` and `unregister` (Python: `register_batch` / `unregister`). When the host offers the batch facade, `start()` submits the whole list in **one** `registerBatch` call — the host validates everything at construction time, so any failure writes nothing and never leaves a half-configured host. Without `registerBatch` it falls back to per-item `register`, and on failure replays `unregister` over **the entire attempted list** (unknown schemas succeed idempotently). A host without `unregister` is still fine: no error is raised, compensation simply cannot run, and `registered` then reports the whole `attempted` list so the residue is on record instead of being swallowed.
+
+When compensation is clean, `start()` **rethrows the host's original error object**: `code`, `message`, and even object identity stay unchanged, so nothing downstream needs adapting. Only when residue actually remains does it attach two fields to that same error — `attempted` (the names tried in this run) and `registered` (the names still left after compensation); the primary error code and wording are untouched.
+
+```javascript
+const { policy } = require('store-rbac-bootstrap-node');
+
+// In-memory host: by default only has / register / unregister (legacy host);
+// with batch it also carries registerBatch (atomic on the host: nothing is written on failure).
+function makeStore({ batch = false, failBatch = null, failRegisterAt = 0, canUnregister = true } = {}) {
+  const known = new Set();
+  let registrations = 0;
+  const store = {
+    setRbac() {},
+    setExemptRoles() {},
+    setDenyWriteRoles() {},
+    setUnconfiguredPolicy() {},
+    has: (name) => known.has(name),
+    register(defn) {
+      registrations += 1;
+      if (registrations === failRegisterAt) throw new Error('逐条注入失败');
+      known.add(defn.name);
+    },
+  };
+  if (canUnregister) store.unregister = (name) => known.delete(name);   // unknown names succeed idempotently
+  if (batch) {
+    store.registerBatch = (items) => {
+      if (failBatch) throw failBatch;
+      for (const { defn } of items) known.add(defn.name);
+    };
+  }
+  return store;
+}
+
+const config = { policy: { mode: 'overlay', roles: {}, grants: [] } };
+const handleFor = (store) => policy.create(store, { source: async () => config, schemas: policy.schemas() });
+
+(async () => {
+  // ① modern host: one registerBatch call registers every schema
+  const modern = makeStore({ batch: true });
+  console.log(await handleFor(modern).start());
+  // { registered: ['RbacRole', 'RbacGrant'], skipped: [] }
+
+  // ② batch failure: clean compensation ⇒ the host error is rethrown as-is, zero residue
+  const hostError = Object.assign(new Error('宿主原文案'), { code: 'HOST_REG_X' });
+  const broken = makeStore({ batch: true, failBatch: hostError });
+  try { await handleFor(broken).start(); }
+  catch (e) {
+    console.log(e === hostError, e.code, e.message);              // true HOST_REG_X 宿主原文案
+    console.log(e.attempted, e.registered);                       // undefined undefined
+  }
+  console.log(broken.has('RbacRole'), broken.has('RbacGrant'));   // false false
+
+  // ③ legacy host (no registerBatch): per-item register, compensated over the same list
+  const legacy = makeStore({ failRegisterAt: 2 });
+  try { await handleFor(legacy).start(); }
+  catch (e) { console.log(e.message, e.attempted); }              // 逐条注入失败 undefined
+  console.log(legacy.has('RbacRole'));                            // false (compensated)
+
+  // ④ host without unregister: compensation cannot run, so the residue is attached
+  const stuck = makeStore({ failRegisterAt: 2, canUnregister: false });
+  try { await handleFor(stuck).start(); }
+  catch (e) { console.log(e.message, e.attempted, e.registered); }
+  // 逐条注入失败 [ 'RbacRole', 'RbacGrant' ] [ 'RbacRole', 'RbacGrant' ]
+})();
+```
+
+The Python side is identical in semantics, with snake_case facades:
+
+```python
+import asyncio
+from store_rbac_bootstrap import policy
+
+
+def make_store(*, batch=False, fail_batch=None, fail_register_at=0, can_unregister=True):
+    class Store:
+        def __init__(self):
+            self.known = set()
+            self.registrations = 0
+
+        def set_rbac(self, v):
+            pass
+
+        def set_exempt_roles(self, v):
+            pass
+
+        def set_deny_write_roles(self, v):
+            pass
+
+        def set_unconfigured_policy(self, v):
+            pass
+
+        def has(self, name):
+            return name in self.known
+
+        def register(self, defn):
+            self.registrations += 1
+            if self.registrations == fail_register_at:
+                raise RuntimeError("逐条注入失败")
+            self.known.add(defn["name"])
+
+        def register_batch(self, items):           # atomic on the host: nothing is written on failure
+            if fail_batch is not None:
+                raise fail_batch
+            for item in items:
+                self.known.add(item["defn"]["name"])
+
+        def unregister(self, name):
+            self.known.discard(name)               # unknown names succeed idempotently
+
+    store = Store()
+    if not batch:
+        del Store.register_batch
+    if not can_unregister:
+        del Store.unregister
+    return store
+
+
+CONFIG = {"policy": {"mode": "overlay", "roles": {}, "grants": []}}
+
+
+def handle_for(store):
+    async def source():
+        return CONFIG
+
+    return policy.create(store, source, policy.schemas())
+
+
+async def main():
+    # ① modern host: one register_batch call registers every schema
+    modern = make_store(batch=True)
+    print(await handle_for(modern).start())
+    # {'registered': ['RbacRole', 'RbacGrant'], 'skipped': []}
+
+    # ② batch failure: clean compensation ⇒ the host error is rethrown as-is, zero residue
+    host_error = RuntimeError("宿主原文案")
+    host_error.code = "HOST_REG_X"
+    broken = make_store(batch=True, fail_batch=host_error)
+    try:
+        await handle_for(broken).start()
+    except RuntimeError as e:
+        print(e is host_error, e.code, str(e))                         # True HOST_REG_X 宿主原文案
+        print(hasattr(e, "attempted"), hasattr(e, "registered"))       # False False
+    print(broken.has("RbacRole"), broken.has("RbacGrant"))             # False False
+
+    # ③ legacy host (no register_batch): per-item register, compensated over the same list
+    legacy = make_store(fail_register_at=2)
+    try:
+        await handle_for(legacy).start()
+    except RuntimeError as e:
+        print(str(e), hasattr(e, "attempted"))                         # 逐条注入失败 False
+    print(legacy.has("RbacRole"))                                      # False (compensated)
+
+    # ④ host without unregister: compensation cannot run, so the residue is attached
+    stuck = make_store(fail_register_at=2, can_unregister=False)
+    try:
+        await handle_for(stuck).start()
+    except RuntimeError as e:
+        print(str(e), e.attempted, e.registered)
+        # 逐条注入失败 ['RbacRole', 'RbacGrant'] ['RbacRole', 'RbacGrant']
+
+
+asyncio.run(main())
+```
+
+### 3. Adapt identity: one bag, two layers, six signatures
 
 Everything is split into a skin-agnostic **decoder** (`bag → ctx`) and a per-skin **adapter** that installs the decoder into an existing seam.
 
@@ -82,13 +249,13 @@ Because signatures differ across skins *and* across runtimes within a skin, the 
 
 An unknown skin name throws at construction. There is no "one signature fits all". The built-in decoders always produce either `ctx` or a strict `null` — never a missing return, which would bypass the skin's explicit clear.
 
-### 3. Adjudication stays in the core
+### 4. Adjudication stays in the core
 
 The policy object is opaque to this package. Validation covers the four-key envelope only; the shared corpus lists policy-content keys such as `mode`, `grants`, `readFields`, `writeFields`, `ownerOnly`, and `condition` as forbidden in the plugin's logic. The object is handed to `setRbac` untouched.
 
 That is the whole point. rust-store owns the decision — the static whitelists, the dynamic RBAC engine, the `creator` pseudo-role, and the `ownerOnly` row condition. This plugin owns only the inputs: a truthful `userId` and the roles that ride with it. If no `userId` reaches the context, the core's ownership condition is simply false; the plugin never guesses, never fills in a default identity, and never turns a missing credential into an anonymous user.
 
-### 4. Errors: three states, no new vocabulary
+### 5. Errors: three states, no new vocabulary
 
 The identity layer has exactly three outcomes, identical in both runtimes:
 
@@ -137,7 +304,7 @@ const store = {
   const handle = policy.create(store, { source: async () => config });
   await handle.start();
   console.log(calls.map(([name]) => name));
-  // ['setExemptRoles', 'setDenyWriteRoles', 'setUnconfiguredPolicy', 'setRbac']
+  // ['setRbac', 'setExemptRoles', 'setDenyWriteRoles', 'setUnconfiguredPolicy']
 
   const decode = identity.jwt({ secret: 'dev-secret-at-least-32-bytes-long!!' });
   const token = jwt.sign({ sub: 'u1', roles: ['editor'] }, 'dev-secret-at-least-32-bytes-long!!');
@@ -189,7 +356,7 @@ async def main():
     handle = policy.create(store, source)
     await handle.start()
     print([name for name, _ in store.calls])
-    # ['set_exempt_roles', 'set_deny_write_roles', 'set_unconfigured_policy', 'set_rbac']
+    # ['set_rbac', 'set_exempt_roles', 'set_deny_write_roles', 'set_unconfigured_policy']
 
     decode = identity.jwt(secret="dev-secret-at-least-32-bytes-long!!")
     token = jwt.encode({"sub": "u1", "roles": ["editor"]}, "dev-secret-at-least-32-bytes-long!!", algorithm="HS256")

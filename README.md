@@ -6,7 +6,7 @@
 ![npm](https://img.shields.io/npm/v/store-rbac-bootstrap-node.svg)
 ![PyPI](https://img.shields.io/pypi/v/store-rbac-bootstrap-py.svg)
 
-- 两个同构运行时，版本都在 **0.2.3**：`store-rbac-bootstrap-node` 与 `store-rbac-bootstrap-py`。
+- 两个同构运行时，目标版本 **0.2.4**（随本批次发布）：`store-rbac-bootstrap-node` 与 `store-rbac-bootstrap-py`。
 - 四个宿主门面，三张皮，六条上下文钩子 —— 没有一行逐皮授权代码。
 - 策略原样搬运给 rust-store；本包从不读取、也不解释它。
 
@@ -24,7 +24,7 @@
 
 两个映射，刻意不多做一件：
 
-1. **策略引导** —— 读一份 JSON 配置，校验它，然后按固定顺序调用宿主 store **既有的** RBAC 门面：`setExemptRoles`、`setDenyWriteRoles`、`setUnconfiguredPolicy`，最后 `setRbac`。可选地注册接入方自带的 schema 定义；不触发任何 DDL。
+1. **策略引导** —— 读一份 JSON 配置，校验它，然后按固定顺序调用宿主 store **既有的** RBAC 门面：`setRbac` 最先，随后 `setExemptRoles`、`setDenyWriteRoles`、`setUnconfiguredPolicy`。可选地注册接入方自带的 schema 定义；不触发任何 DDL。
 2. **身份适配** —— 把 JWT、API Key 或 cookie session 解码成 `{userId, roles}`，再把解码器包成每张皮所要求的那条钩子签名。
 
 | 它做 | 它拒绝做 |
@@ -41,7 +41,7 @@
 | Node | `store-rbac-bootstrap-node` | `npm i store-rbac-bootstrap-node` | `require('store-rbac-bootstrap-node')` | Node >= 18 |
 | Python | `store-rbac-bootstrap-py` | `pip install store-rbac-bootstrap-py` | `import store_rbac_bootstrap` | Python >= 3.10 |
 
-两者都是 **0.2.3**，实现同一份 [`spec/00-protocol.md`](./spec/00-protocol.md)。自有依赖只有 `jsonwebtoken ^9`（Node）与 `PyJWT >= 2.8`（Python）。宿主 store 声明为**可选 peer**（`nodejs-store >= 3.0.0` / `py-store >= 3.0.0`）—— 没有运行时依赖，因为 store 实例由接入方传入。
+两者目标版本都是 **0.2.4**（随本批次发布），实现同一份 [`spec/00-protocol.md`](./spec/00-protocol.md)。自有依赖只有 `jsonwebtoken ^9`（Node）与 `PyJWT >= 2.8`（Python）。宿主 store 声明为**可选 peer**（`nodejs-store >= 3.0.0` / `py-store >= 3.0.0`）—— 没有运行时依赖，因为 store 实例由接入方传入。
 
 ## 关键机制
 
@@ -51,14 +51,181 @@
 
 1. 从选定的来源读配置（`file`、`url`、`db`，或你自己的函数）。读取失败原样传播。
 2. 校验信封。顶层只允许四个键；未知键、非数组的 `exemptRoles`、或不在 `"open"` / `"closed"` 之内的 `unconfiguredPolicy`，都会在**任何门面调用之前**抛错 —— 坏配置不可能留下半应用状态。
-3. 用同步且幂等的 `has` / `register` 注册生效的 `schemas` 集合。默认 `[]`，什么都不注册。
+3. 用同步的 `has` 过滤宿主已有的表，再注册生效的 `schemas` 集合：优先单次 `registerBatch`，旧宿主回落逐条 `register`，失败按整份尝试清单 `unregister` 补偿（见下面「2. 原子注册与回滚」）。默认 `[]`，什么都不注册。
 4. 先应用 `setRbac`（唯一会因配置内容非法在 core 解析期抛错的步骤），再应用其余三个清单门面 —— 失败时后续步骤零执行，不留半配置。
 
 `reload()` 不做「先清空再重注入」，而是直接重跑 `start()`：`setRbac` 由 core 先解析、成功才替换，解析失败时旧策略保留——因此重载失败不会把鉴权放开。调用是幂等的：注入参考 schema 时，第一次 `start()` 报 `{ registered: ['RbacRole', 'RbacGrant'], skipped: [] }`，第二次报 `{ registered: [], skipped: ['RbacRole', 'RbacGrant'] }`。插件不带 watcher，也不带定时器：何时 reload 由你决定。
 
 schema 归属是解耦的。本包**不提供权威 RBAC schema**，也不提供业务 schema。`policy.schemas()` 返回两份*参考*定义 —— `RbacRole`（`__rbac_roles`）与 `RbacGrant`（`__rbac_grants`）—— 每次调用深拷贝。只有你注入时才用得上，且只用于 `register` 定义，从不用于建表。
 
-### 2. 适配身份：一个 bag，两层，六种签名
+### 2. 原子注册与回滚
+
+schema 注册依赖宿主两个**可选**门面：`registerBatch` 与 `unregister`（Python 侧为 `register_batch` / `unregister`）。宿主提供批量门面时，`start()` 用**一次** `registerBatch` 提交整份清单 —— 宿主在构造期完成全部校验，任一失败即零写入，因此失败时宿主上不会有半配置。宿主没有 `registerBatch` 时自动回落逐条 `register`，并在失败后对**本次尝试的整份清单**重放 `unregister` 补偿（未知 schema 幂等成功）。宿主没有 `unregister` 也不会报错，只是补偿无从执行：此时 `registered` 按整份 `attempted` 报告，让残留有据可查，而不是被静默吞掉。
+
+补偿干净时，`start()` **直接透传宿主原错误对象**：`code`、`message` 乃至对象同一性都不变，下游无需任何适配。只有补偿后确有残留，才在这同一个错误对象上附加 `attempted`（本次尝试的名字）与 `registered`（补偿后仍残留的名字），主错误码与文案照旧不动。
+
+```javascript
+const { policy } = require('store-rbac-bootstrap-node');
+
+// 内存宿主：默认只有 has / register / unregister（旧宿主）；
+// batch 为真时才具备 registerBatch（宿主批量原子：失败零写入）。
+function makeStore({ batch = false, failBatch = null, failRegisterAt = 0, canUnregister = true } = {}) {
+  const known = new Set();
+  let registrations = 0;
+  const store = {
+    setRbac() {},
+    setExemptRoles() {},
+    setDenyWriteRoles() {},
+    setUnconfiguredPolicy() {},
+    has: (name) => known.has(name),
+    register(defn) {
+      registrations += 1;
+      if (registrations === failRegisterAt) throw new Error('逐条注入失败');
+      known.add(defn.name);
+    },
+  };
+  if (canUnregister) store.unregister = (name) => known.delete(name);   // 未知名字幂等成功
+  if (batch) {
+    store.registerBatch = (items) => {
+      if (failBatch) throw failBatch;
+      for (const { defn } of items) known.add(defn.name);
+    };
+  }
+  return store;
+}
+
+const config = { policy: { mode: 'overlay', roles: {}, grants: [] } };
+const handleFor = (store) => policy.create(store, { source: async () => config, schemas: policy.schemas() });
+
+(async () => {
+  // ① 新宿主：一次 registerBatch 注册全部 schema
+  const modern = makeStore({ batch: true });
+  console.log(await handleFor(modern).start());
+  // { registered: ['RbacRole', 'RbacGrant'], skipped: [] }
+
+  // ② 批量失败：补偿干净 ⇒ 宿主原错误原样抛出，宿主上零残留
+  const hostError = Object.assign(new Error('宿主原文案'), { code: 'HOST_REG_X' });
+  const broken = makeStore({ batch: true, failBatch: hostError });
+  try { await handleFor(broken).start(); }
+  catch (e) {
+    console.log(e === hostError, e.code, e.message);              // true HOST_REG_X 宿主原文案
+    console.log(e.attempted, e.registered);                       // undefined undefined
+  }
+  console.log(broken.has('RbacRole'), broken.has('RbacGrant'));   // false false
+
+  // ③ 旧宿主（无 registerBatch）：逐条 register，失败后按同一清单 unregister 补偿
+  const legacy = makeStore({ failRegisterAt: 2 });
+  try { await handleFor(legacy).start(); }
+  catch (e) { console.log(e.message, e.attempted); }              // 逐条注入失败 undefined
+  console.log(legacy.has('RbacRole'));                            // false（已补偿）
+
+  // ④ 宿主无 unregister：补偿无法执行，残留清单才附加到原错误上
+  const stuck = makeStore({ failRegisterAt: 2, canUnregister: false });
+  try { await handleFor(stuck).start(); }
+  catch (e) { console.log(e.message, e.attempted, e.registered); }
+  // 逐条注入失败 [ 'RbacRole', 'RbacGrant' ] [ 'RbacRole', 'RbacGrant' ]
+})();
+```
+
+Python 侧语义完全一致，门面名为 snake_case：
+
+```python
+import asyncio
+from store_rbac_bootstrap import policy
+
+
+def make_store(*, batch=False, fail_batch=None, fail_register_at=0, can_unregister=True):
+    class Store:
+        def __init__(self):
+            self.known = set()
+            self.registrations = 0
+
+        def set_rbac(self, v):
+            pass
+
+        def set_exempt_roles(self, v):
+            pass
+
+        def set_deny_write_roles(self, v):
+            pass
+
+        def set_unconfigured_policy(self, v):
+            pass
+
+        def has(self, name):
+            return name in self.known
+
+        def register(self, defn):
+            self.registrations += 1
+            if self.registrations == fail_register_at:
+                raise RuntimeError("逐条注入失败")
+            self.known.add(defn["name"])
+
+        def register_batch(self, items):           # 宿主批量原子：失败零写入
+            if fail_batch is not None:
+                raise fail_batch
+            for item in items:
+                self.known.add(item["defn"]["name"])
+
+        def unregister(self, name):
+            self.known.discard(name)               # 未知名字幂等成功
+
+    store = Store()
+    if not batch:
+        del Store.register_batch
+    if not can_unregister:
+        del Store.unregister
+    return store
+
+
+CONFIG = {"policy": {"mode": "overlay", "roles": {}, "grants": []}}
+
+
+def handle_for(store):
+    async def source():
+        return CONFIG
+
+    return policy.create(store, source, policy.schemas())
+
+
+async def main():
+    # ① 新宿主：一次 register_batch 注册全部 schema
+    modern = make_store(batch=True)
+    print(await handle_for(modern).start())
+    # {'registered': ['RbacRole', 'RbacGrant'], 'skipped': []}
+
+    # ② 批量失败：补偿干净 ⇒ 宿主原错误原样抛出，宿主上零残留
+    host_error = RuntimeError("宿主原文案")
+    host_error.code = "HOST_REG_X"
+    broken = make_store(batch=True, fail_batch=host_error)
+    try:
+        await handle_for(broken).start()
+    except RuntimeError as e:
+        print(e is host_error, e.code, str(e))                         # True HOST_REG_X 宿主原文案
+        print(hasattr(e, "attempted"), hasattr(e, "registered"))       # False False
+    print(broken.has("RbacRole"), broken.has("RbacGrant"))             # False False
+
+    # ③ 旧宿主（无 register_batch）：逐条 register，失败后按同一清单 unregister 补偿
+    legacy = make_store(fail_register_at=2)
+    try:
+        await handle_for(legacy).start()
+    except RuntimeError as e:
+        print(str(e), hasattr(e, "attempted"))                         # 逐条注入失败 False
+    print(legacy.has("RbacRole"))                                      # False（已补偿）
+
+    # ④ 宿主无 unregister：补偿无法执行，残留清单才附加到原错误上
+    stuck = make_store(fail_register_at=2, can_unregister=False)
+    try:
+        await handle_for(stuck).start()
+    except RuntimeError as e:
+        print(str(e), e.attempted, e.registered)
+        # 逐条注入失败 ['RbacRole', 'RbacGrant'] ['RbacRole', 'RbacGrant']
+
+
+asyncio.run(main())
+```
+
+### 3. 适配身份：一个 bag，两层，六种签名
 
 一切被拆成与皮无关的**解码器**（`bag → ctx`），以及把解码器装进既有接缝的逐皮**适配器**。
 
@@ -82,13 +249,13 @@ bag 是一个扁平映射，凭证键均为小写；同一个头出现多次时�
 
 未知皮名在构造时抛错。不存在「一套签名通用」。内置解码器永远产出 `ctx` 或严格的 `null` —— 绝不缺一个返回值，那会绕开该皮的显式清除。
 
-### 3. 裁决留在 core
+### 4. 裁决留在 core
 
 策略对象对本包是不透明的。校验只覆盖四键信封；共享语料把 `mode`、`grants`、`readFields`、`writeFields`、`ownerOnly`、`condition` 这类策略内容键列为插件逻辑中的禁词。对象原样交给 `setRbac`。
 
 这正是重点。rust-store 拥有判决 —— 静态白名单、动态 RBAC 引擎、`creator` 伪角色、`ownerOnly` 行条件。本插件只拥有输入：一个真实的 `userId`，以及随它而来的角色。如果没有 `userId` 抵达上下文，core 的归属条件自然为假；插件从不猜、从不填默认身份、从不把缺失凭证变成匿名用户。
 
-### 4. 错误：三种状态，不新增词汇
+### 5. 错误：三种状态，不新增词汇
 
 身份层恰好三种结果，两个运行时完全一致：
 
@@ -137,7 +304,7 @@ const store = {
   const handle = policy.create(store, { source: async () => config });
   await handle.start();
   console.log(calls.map(([name]) => name));
-  // ['setExemptRoles', 'setDenyWriteRoles', 'setUnconfiguredPolicy', 'setRbac']
+  // ['setRbac', 'setExemptRoles', 'setDenyWriteRoles', 'setUnconfiguredPolicy']
 
   const decode = identity.jwt({ secret: 'dev-secret-at-least-32-bytes-long!!' });
   const token = jwt.sign({ sub: 'u1', roles: ['editor'] }, 'dev-secret-at-least-32-bytes-long!!');
@@ -189,7 +356,7 @@ async def main():
     handle = policy.create(store, source)
     await handle.start()
     print([name for name, _ in store.calls])
-    # ['set_exempt_roles', 'set_deny_write_roles', 'set_unconfigured_policy', 'set_rbac']
+    # ['set_rbac', 'set_exempt_roles', 'set_deny_write_roles', 'set_unconfigured_policy']
 
     decode = identity.jwt(secret="dev-secret-at-least-32-bytes-long!!")
     token = jwt.encode({"sub": "u1", "roles": ["editor"]}, "dev-secret-at-least-32-bytes-long!!", algorithm="HS256")
