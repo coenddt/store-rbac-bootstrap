@@ -10,6 +10,7 @@ class MockStore:
         self.known_schemas = set()
         self.registered_schemas = []                        # 已注册的 schema 名（按序）
         self._batch_failures = 1 if fail_batch else 0
+        self._batch_error = fail_batch if isinstance(fail_batch, BaseException) else RuntimeError("注入失败")
         self._fail_unregister = fail_unregister
         if unregister:
             self.unregister = self._unregister
@@ -45,7 +46,7 @@ class MockStore:
         self.calls.append(("register_batch", [it["defn"]["name"] for it in items]))
         if self._batch_failures > 0:
             self._batch_failures -= 1
-            raise RuntimeError("注入失败")
+            raise self._batch_error
         for it in items:
             self.known_schemas.add(it["defn"]["name"])
             self.registered_schemas.append(it["defn"]["name"])
