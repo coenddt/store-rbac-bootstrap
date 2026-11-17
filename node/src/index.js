@@ -1,7 +1,7 @@
 // store-rbac-bootstrap/node/src/index.js
 'use strict';
 
-const fs = require('fs');
+const fs = require('node:fs');
 
 const { RBAC_SCHEMAS } = require('./schemas');
 const identity = require('./identity');
