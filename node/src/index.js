@@ -76,7 +76,7 @@ function rollbackRegistered(store, names) {
   for (const name of names) {
     try {
       store.unregister(name);
-    } catch (e) {
+    } catch {
       residual.push(name);
     }
   }
