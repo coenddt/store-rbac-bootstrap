@@ -153,6 +153,7 @@ function create(store, opts) {
   const effectiveSchemas = _resolveSchemas(opts);
   if (effectiveSchemas.length > 0) _assertSchemaFacades(store);
 
+  /** 读取策略源并四步应用（setRbac 先行、schema 注册随后、三张清单垫后）；返回 {registered, skipped} */
   async function start() {
     const config = await opts.source();      // 读取失败原样上抛（不吞错）
     validate(config);                        // 校验先于应用（此时零门面调用）
@@ -167,6 +168,7 @@ function create(store, opts) {
     return { registered: attempted, skipped };
   }
 
+  /** 重载：等价重跑 start（不清旧策略，解析失败时保留旧策略、鉴权不放开） */
   async function reload() {
     // 禁止先 setRbac(null)：新策略解析失败时，空策略会让鉴权在窗口内放开。
     // setRbac 由 core 先解析、成功才替换，失败保留旧策略；直接重跑 start() 即可原子替换。
@@ -221,6 +223,7 @@ function putKey(bag, key, value) {
   if (typeof v === 'string' && v) bag[k] = v;
 }
 
+/** 遍历适配：把「取键值对」的差异回调统一接到 putKey（小写归一 + 取首） */
 function putEntry(bag, iterate) {
   iterate((k, v) => putKey(bag, k, v));
 }
