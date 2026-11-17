@@ -17,7 +17,7 @@ const { policy } = require('../src');
 const ENABLED = process.env.STORE_NATIVE === '1';
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017';
 
-test('参考 schema bootstrap 后对普通角色可读（真实 core）', { skip: !ENABLED, timeout: 60000 }, async () => {
+test('参考 schema bootstrap 后对普通角色可读（真实 core）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
   const { MongoClient } = require('mongodb');
   const host = require('nodejs-store');
   const client = new MongoClient(MONGO_URI);
@@ -50,7 +50,7 @@ test('参考 schema bootstrap 后对普通角色可读（真实 core）', { skip
   }
 });
 
-test('write: [] 拒写 + closed 姿态下 read: null 整表不可见（真实 core）', { skip: !ENABLED, timeout: 60000 }, async () => {
+test('write: [] 拒写 + closed 姿态下 read: null 整表不可见（真实 core）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
   const { MongoClient } = require('mongodb');
   const host = require('nodejs-store');
   const client = new MongoClient(MONGO_URI);
@@ -99,7 +99,7 @@ test('write: [] 拒写 + closed 姿态下 read: null 整表不可见（真实 co
   }
 });
 
-test('start() 中途注册失败 ⇒ 已注册表残留（真实门面，非原子）', { skip: !ENABLED, timeout: 60000 }, async () => {
+test('start() 中途注册失败 ⇒ 已注册表残留（真实门面，非原子）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
   const { MongoClient } = require('mongodb');
   const host = require('nodejs-store');
   const client = new MongoClient(MONGO_URI);
