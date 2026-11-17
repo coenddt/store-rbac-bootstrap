@@ -13,24 +13,38 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { policy } = require('../src');
+const { refPolicy } = require('./helpers/rbac-fixtures');
 
 const ENABLED = process.env.STORE_NATIVE === '1';
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://127.0.0.1:27017';
 
-test('参考 schema bootstrap 后对普通角色可读（真实 core）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
+/**
+ * 真实宿主前奏（本文件三用例共用）：连接 Mongo → 独立库 drop + host.init → fn({host})。
+ * fn 可返回清理函数（在 close 连接前执行）；connect 之后任何失败都走 finally close（对齐原 try 包裹）。
+ */
+async function withNativeStore(dbName, fn) {
   const { MongoClient } = require('mongodb');
   const host = require('nodejs-store');
   const client = new MongoClient(MONGO_URI);
   await client.connect();
+  let cleanup;
   try {
-    const db = client.db('rbac_native_read');
+    const db = client.db(dbName);
     await db.dropDatabase();
     await host.init(db);
+    cleanup = await fn({ host });
+  } finally {
+    if (cleanup) await cleanup();
+    await client.close();
+  }
+}
 
-    const handle = policy.create(host.store, {
-      source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
-      schemas: policy.schemas(),
-    });
+/** 参考两表 policy handle（跨文件共用夹具，入参 host.store） */
+const createRefPolicy = (host) => refPolicy(host.store);
+
+test('参考 schema bootstrap 后对普通角色可读（真实 core）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
+  await withNativeStore('rbac_native_read', async ({ host }) => {
+    const handle = createRefPolicy(host);
     const started = await handle.start();
     assert.deepEqual(started.registered, ['RbacRole', 'RbacGrant']);
 
@@ -45,24 +59,12 @@ test('参考 schema bootstrap 后对普通角色可读（真实 core）', { skip
       fields: { _id: { type: 'string' } }, relations: {}, indexes: [],
     });
     await assert.rejects(() => host.store.query('P_Empty', '{ _id }', {}), /无访问权限/);
-  } finally {
-    await client.close();
-  }
+  });
 });
 
 test('write: [] 拒写 + closed 姿态下 read: null 整表不可见（真实 core）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
-  const { MongoClient } = require('mongodb');
-  const host = require('nodejs-store');
-  const client = new MongoClient(MONGO_URI);
-  await client.connect();
-  try {
-    const db = client.db('rbac_native_scope');
-    await db.dropDatabase();
-    await host.init(db);
-    const handle = policy.create(host.store, {
-      source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
-      schemas: policy.schemas(),
-    });
+  await withNativeStore('rbac_native_scope', async ({ host }) => {
+    const handle = createRefPolicy(host);
     await handle.start();
 
     host.store.setContext({ userId: 'u1', role: 'member' });
@@ -90,24 +92,18 @@ test('write: [] 拒写 + closed 姿态下 read: null 整表不可见（真实 co
     host.store.setExemptRoles(['auditor']);
     host.store.setContext({ userId: 'u2', role: 'auditor' });
     assert.deepEqual(await host.store.query('RbacRole', '{ _id }', {}), []);
-  } finally {
-    // 恢复全局策略，避免姿态/豁免穿透到后续用例
-    host.store.setContext(null);
-    host.store.setExemptRoles([]);
-    host.store.setUnconfiguredPolicy('open');
-    await client.close();
-  }
+
+    // 恢复全局策略须先于连接关闭（helper 的 cleanup 在 finally 中先跑），避免姿态/豁免穿透到后续用例
+    return async () => {
+      host.store.setContext(null);
+      host.store.setExemptRoles([]);
+      host.store.setUnconfiguredPolicy('open');
+    };
+  });
 });
 
 test('start() 中途注册失败 ⇒ 已注册表残留（真实门面，非原子）', { skip: ENABLED ? false : '[环境依赖] 需 STORE_NATIVE=1（真实 rust core 原生执行）', timeout: 60000 }, async () => {
-  const { MongoClient } = require('mongodb');
-  const host = require('nodejs-store');
-  const client = new MongoClient(MONGO_URI);
-  await client.connect();
-  try {
-    const db = client.db('rbac_native_partial');
-    await db.dropDatabase();
-    await host.init(db);
+  await withNativeStore('rbac_native_partial', async ({ host }) => {
     const handle = policy.create(host.store, {
       source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
       // 自定义两表：参考表可能已被上述用例注册进宿主，无法再次触发 register 路径
@@ -127,7 +123,5 @@ test('start() 中途注册失败 ⇒ 已注册表残留（真实门面，非原�
     // 取证实际后果（是否非原子）：第一张表已进入宿主注册表
     assert.equal(host.store.has('PartialA'), true);
     assert.equal(host.store.has('PartialB'), false);
-  } finally {
-    await client.close();
-  }
+  });
 });

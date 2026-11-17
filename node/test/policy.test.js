@@ -8,6 +8,7 @@ const path = require('node:path');
 
 const { policy } = require('../src');
 const { mockStore } = require('./mock-store');
+const { refPolicy } = require('./helpers/rbac-fixtures');
 
 test('T1 完整配置：四键齐，应用顺序固定（策略最先，失败零副作用）', async () => {
   const store = mockStore();
@@ -134,10 +135,7 @@ test('T10 构造期：opts.source 非函数 → 抛 Error', () => {
 
 test('T11 旧宿主（无 registerBatch/unregister）：中途失败整份残留（改前失败取证）', async () => {
   const store = mockStore();
-  const handle = policy.create(store, {
-    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
-    schemas: policy.schemas(),
-  });
+  const handle = refPolicy(store);
   const original = store.register.bind(store);
   let calls = 0;
   store.register = (defn) => {
@@ -158,10 +156,7 @@ test('T11 旧宿主（无 registerBatch/unregister）：中途失败整份残留
 
 test('T13 新宿主：单次 registerBatch 原子注册，顺序在策略之后、清单与预期一致', async () => {
   const store = mockStore({ batch: true, unregister: true });
-  const handle = policy.create(store, {
-    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
-    schemas: policy.schemas(),
-  });
+  const handle = refPolicy(store);
   const result = await handle.start();
   assert.deepEqual(result, { registered: ['RbacRole', 'RbacGrant'], skipped: [] });
   const batchCalls = store.calls.filter((c) => c[0] === 'registerBatch');
@@ -184,10 +179,7 @@ test('T14 批量失败：整份清单补偿后零残留，原错误原样透传�
     }
     return originalBatch(items);
   };
-  const handle = policy.create(store, {
-    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
-    schemas: policy.schemas(),
-  });
+  const handle = refPolicy(store);
   await assert.rejects(() => handle.start(), (e) => {
     assert.equal(e, hostErr, '补偿成功必须原样透传宿主错误对象');
     assert.equal(e.code, 'HOST_REG_X', '主错误码保持宿主原值');
@@ -211,10 +203,7 @@ test('T14 批量失败：整份清单补偿后零残留，原错误原样透传�
 
 test('T15 补偿失败：原错误上如实附加残留清单，不改写码值与文案', async () => {
   const store = mockStore({ batch: true, unregister: true, failBatch: true, failUnregister: true });
-  const handle = policy.create(store, {
-    source: async () => ({ policy: { mode: 'overlay', roles: {}, grants: [] } }),
-    schemas: policy.schemas(),
-  });
+  const handle = refPolicy(store);
   await assert.rejects(() => handle.start(), (e) => {
     assert.equal(e.message, '注入失败', '主文案不被改写');
     assert.equal(e.code, undefined, '不加包装码');
