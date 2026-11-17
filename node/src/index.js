@@ -33,6 +33,16 @@ function db(loader) {
   return async () => loader();
 }
 
+/** exemptRoles / denyWriteRoles 校验：可缺省，出现则必须是字符串数组 */
+function _validateRoles(config) {
+  for (const key of ['exemptRoles', 'denyWriteRoles']) {
+    const v = config[key];
+    if (v !== undefined && (!Array.isArray(v) || v.some((r) => typeof r !== 'string'))) {
+      throw new Error(`引导配置 ${key} 必须是字符串数组`);
+    }
+  }
+}
+
 /** 配置校验（校验先于应用；任一不符即抛 Error，此时零门面调用） */
 function validate(config) {
   if (config === null || typeof config !== 'object' || Array.isArray(config)) {
@@ -40,12 +50,7 @@ function validate(config) {
   }
   const unknown = Object.keys(config).filter((k) => !ALLOWED_KEYS.includes(k));
   if (unknown.length) throw new Error(`引导配置含未知键: ${unknown.join(', ')}`);
-  for (const key of ['exemptRoles', 'denyWriteRoles']) {
-    const v = config[key];
-    if (v !== undefined && (!Array.isArray(v) || v.some((r) => typeof r !== 'string'))) {
-      throw new Error(`引导配置 ${key} 必须是字符串数组`);
-    }
-  }
+  _validateRoles(config);
   const p = config.unconfiguredPolicy;
   if (p !== undefined && p !== 'open' && p !== 'closed') {
     throw new Error(`引导配置 unconfiguredPolicy 只能是 "open" 或 "closed"`);
@@ -83,21 +88,11 @@ function rollbackRegistered(store, names) {
   return residual;
 }
 
-/** 构造引导句柄；构造期校验 store 门面齐备 + source 为函数 */
-function create(store, opts) {
-  if (!store || typeof store !== 'object') throw new Error('policy.create 需要 store 实例');
-  for (const name of FACADES) {
-    if (typeof store[name] !== 'function') throw new Error(`store 缺少门面方法: ${name}`);
-  }
-  if (!opts || typeof opts.source !== 'function') throw new Error('policy.create 需要 opts.source（策略源函数）');
-
-  // schemas：要注册进宿主的定义注入点（库不内置权威 RBAC schema）——
-  // 缺省 / null / false → 不注册任何表；数组 → 逐项校验后按序注册
+/** schemas 选项解析：缺省 / null / false → 不注册任何表；数组 → 逐项校验后深拷贝；其余类型抛错 */
+function _resolveSchemas(opts) {
   const schemasOpt = opts.schemas === undefined ? [] : opts.schemas;
-  let effectiveSchemas;
-  if (schemasOpt === null || schemasOpt === false) {
-    effectiveSchemas = [];
-  } else if (Array.isArray(schemasOpt)) {
+  if (schemasOpt === null || schemasOpt === false) return [];
+  if (Array.isArray(schemasOpt)) {
     schemasOpt.forEach((defn, i) => {
       if (defn === null || typeof defn !== 'object') {
         throw new Error(`policy.create: schemas[${i}] 须为对象`);
@@ -106,17 +101,57 @@ function create(store, opts) {
         throw new Error(`policy.create: schemas[${i}].name 须为非空字符串`);
       }
     });
-    effectiveSchemas = JSON.parse(JSON.stringify(schemasOpt));
-  } else {
-    throw new Error('policy.create: schemas 须为数组、null 或 false');
+    return JSON.parse(JSON.stringify(schemasOpt));
   }
-  // 条件化门面校验：仅当有 schema 需要注册时才要求宿主门面（向后兼容旧 store）
-  if (effectiveSchemas.length > 0) {
-    if (typeof store.has !== 'function') throw new Error('store 缺少门面方法: has');
-    if (typeof store.register !== 'function' && typeof store.registerBatch !== 'function') {
-      throw new Error('store 缺少门面方法: register 或 registerBatch');
+  throw new Error('policy.create: schemas 须为数组、null 或 false');
+}
+
+/** 条件化门面校验：仅当有 schema 需要注册时才要求宿主门面（向后兼容旧 store） */
+function _assertSchemaFacades(store) {
+  if (typeof store.has !== 'function') throw new Error('store 缺少门面方法: has');
+  if (typeof store.register !== 'function' && typeof store.registerBatch !== 'function') {
+    throw new Error('store 缺少门面方法: register 或 registerBatch');
+  }
+}
+
+/** 注册未存在 schema；失败按整份清单补偿后透传原错误（unregister 对未知 schema 幂等）。返回 {attempted, skipped} */
+function _registerPending(store, effectiveSchemas) {
+  const pending = [];
+  const skipped = [];
+  for (const defn of effectiveSchemas) {
+    if (store.has(defn.name)) skipped.push(defn.name);  // has 为同步门面
+    else pending.push(defn);
+  }
+  const attempted = pending.map((defn) => defn.name);
+  if (pending.length) {
+    try {
+      registerAll(store, pending);        // 批量原子；旧宿主逐条（需补偿）
+    } catch (e) {
+      // 注册失败后按整份清单补偿（unregister 对未知 schema 幂等），不静默留下半配置。
+      const residual = rollbackRegistered(store, attempted);
+      // 补偿干净：直接透传宿主原错误，错误码与文案保持原样（下游无需适配）。
+      // 仍有残留：只在原错误上附加 attempted / registered 字段，不改码值与文案。
+      if (residual.length && e && typeof e === 'object') {
+        e.registered = residual;
+        e.attempted = attempted.slice();
+      }
+      throw e;
     }
   }
+  return { attempted, skipped };
+}
+
+/** 构造引导句柄；构造期校验 store 门面齐备 + source 为函数 */
+function create(store, opts) {
+  if (!store || typeof store !== 'object') throw new Error('policy.create 需要 store 实例');
+  for (const name of FACADES) {
+    if (typeof store[name] !== 'function') throw new Error(`store 缺少门面方法: ${name}`);
+  }
+  if (!opts || typeof opts.source !== 'function') throw new Error('policy.create 需要 opts.source（策略源函数）');
+
+  // schemas：要注册进宿主的定义注入点（库不内置权威 RBAC schema）
+  const effectiveSchemas = _resolveSchemas(opts);
+  if (effectiveSchemas.length > 0) _assertSchemaFacades(store);
 
   async function start() {
     const config = await opts.source();      // 读取失败原样上抛（不吞错）
@@ -125,28 +160,7 @@ function create(store, opts) {
     // （core 先解析、成功才替换，失败保留旧策略）。放在 schema 注册与其余门面之前
     // ⇒ 解析失败时零副作用，不存在「半配置」。
     await store.setRbac(config.policy ?? null);                      // ① 策略（唯一易失败项）
-    const pending = [];
-    const skipped = [];
-    for (const defn of effectiveSchemas) {
-      if (store.has(defn.name)) skipped.push(defn.name);  // has 为同步门面
-      else pending.push(defn);
-    }
-    const attempted = pending.map((defn) => defn.name);
-    if (pending.length) {
-      try {
-        registerAll(store, pending);        // 批量原子；旧宿主逐条（需补偿）
-      } catch (e) {
-        // 注册失败后按整份清单补偿（unregister 对未知 schema 幂等），不静默留下半配置。
-        const residual = rollbackRegistered(store, attempted);
-        // 补偿干净：直接透传宿主原错误，错误码与文案保持原样（下游无需适配）。
-        // 仍有残留：只在原错误上附加 attempted / registered 字段，不改码值与文案。
-        if (residual.length && e && typeof e === 'object') {
-          e.registered = residual;
-          e.attempted = attempted.slice();
-        }
-        throw e;
-      }
-    }
+    const { attempted, skipped } = _registerPending(store, effectiveSchemas);
     await store.setExemptRoles(config.exemptRoles ?? []);            // ② 角色清单（纯赋值）
     await store.setDenyWriteRoles(config.denyWriteRoles ?? []);      // ③ 拒写清单（纯赋值）
     await store.setUnconfiguredPolicy(config.unconfiguredPolicy ?? 'open'); // ④ 未配置姿态（纯赋值）
