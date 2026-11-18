@@ -14,15 +14,19 @@ const FACADES = ['setRbac', 'setExemptRoles', 'setDenyWriteRoles', 'setUnconfigu
  *         + schema 注入点（可选参考定义 → 宿主 register；schema 归属上层业务）
  * ------------------------------------------------------------------ */
 
-/** 策略源 ①：本地文件 → JSON.parse；文件不存在 / JSON 非法 ⇒ 抛 Error */
+/** 策略源 ①：本地文件 → JSON.parse；文件不存在 / JSON 非法 ⇒ 抛 Error（异步读，不阻塞事件循环） */
 function file(path) {
-  return async () => JSON.parse(fs.readFileSync(path, 'utf8'));
+  return async () => JSON.parse(await fs.promises.readFile(path, 'utf8'));
 }
 
 /** 策略源 ②：远端策略分发服务（集中下发、判决仍在本进程 core）→ fetch；非 2xx / JSON 非法 ⇒ 抛 Error */
 function url(u, opts = {}) {
+  const { headers = {}, timeoutMs = 30000 } = opts;
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new TypeError(`timeoutMs 必须是正数（毫秒），收到：${String(timeoutMs)}`);
+  }
   return async () => {
-    const res = await fetch(u, { headers: opts.headers || {} });
+    const res = await fetch(u, { headers, signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`策略源请求失败: ${res.status} ${u}`);
     return res.json();
   };

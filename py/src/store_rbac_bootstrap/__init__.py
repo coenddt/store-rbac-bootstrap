@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,18 +30,38 @@ async def _call(fn, arg):
 
 
 def file(path):                                    # 策略源 ①：本地文件
+    """策略源：读本地 JSON 文件（经 to_thread，不阻塞事件循环）。"""
     async def source():
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        text = await asyncio.to_thread(Path(path).read_text, encoding="utf-8")
+        return json.loads(text)
     return source
 
 
-def url(u, headers=None):                          # 策略源 ②：远端策略分发服务
-    async def source():
+def url(u, headers=None, timeout_ms=30_000):       # 策略源 ②：远端策略分发服务
+    """策略源：远端 HTTP(S) 策略分发服务（有界超时，不阻塞事件循环）。
+
+    :param timeout_ms: 超时毫秒，必须为正数（缺省 30000）；0 / 负数 / 非数值抛 ``TypeError``。
+    :raises ValueError: ``u`` 的 scheme 不是 http/https（禁 file:// 等非 HTTP 传输面）。
+    """
+    if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, (int, float)):
+        raise TypeError(f"timeout_ms 必须是正数（毫秒），收到：{timeout_ms!r}")
+    if timeout_ms <= 0:
+        raise TypeError(
+            f"timeout_ms 必须是正数（毫秒），收到：{timeout_ms!r}（0/负数即无超时，不被接受）"
+        )
+    if urllib.parse.urlparse(u).scheme.lower() not in ("http", "https"):
+        raise ValueError(f"策略源仅支持 http/https scheme，收到：{u!r}")
+
+    def _fetch():
         req = urllib.request.Request(u, headers=headers or {})
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=timeout_ms / 1000) as resp:
             if not (200 <= resp.status < 300):
                 raise ValueError(f"策略源请求失败: {resp.status} {u}")
             return json.loads(resp.read().decode("utf-8"))
+
+    async def source():
+        return await asyncio.to_thread(_fetch)
+
     return source
 
 

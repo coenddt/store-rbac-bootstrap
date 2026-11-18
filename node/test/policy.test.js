@@ -221,3 +221,31 @@ test('T16 构造期：宿主只提供 registerBatch 也可创建（门面放宽�
     schemas: policy.schemas(),
   }));
 });
+
+// ── 策略源 ②：url() 的超时契约（缺陷回归） ─────────────────────────────
+
+test('policy.url: 0 / 负数 / 非数值 ⇒ 构造期抛 TypeError（禁静默退回无超时）', () => {
+  for (const bad of [0, -1, -0.5, '30000', NaN, Infinity, null, true]) {
+    assert.throws(
+      () => policy.url('http://127.0.0.1:1/policy', { timeoutMs: bad }),
+      TypeError,
+      `timeoutMs=${String(bad)} 应抛 TypeError`,
+    );
+  }
+});
+
+test('policy.url: 请求带 AbortSignal 超时；非 2xx 抛 Error 且不吞错', async (t) => {
+  const seen = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (u, init) => {
+    seen.push(init.signal);
+    return { ok: false, status: 503, json: async () => ({}) };
+  };
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  await assert.rejects(
+    () => policy.url('http://127.0.0.1:1/policy')(),
+    /策略源请求失败: 503/,
+  );
+  assert.ok(seen[0] instanceof AbortSignal, '必须挂超时信号（此前无 signal）');
+});

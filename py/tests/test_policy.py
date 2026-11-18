@@ -275,3 +275,47 @@ def test_create_accepts_batch_only_store():
     store = MockStore(batch=True)
     store.register = None
     assert policy.create(store, make_source({}), ref_schemas()) is not None
+
+
+# ── 策略源 ②：url() 的超时与 scheme 契约（缺陷回归） ─────────────────────
+
+def test_policy_url_rejects_unbounded_or_invalid_timeout():
+    """0 / 负数 / 非数值即无超时，必须显式拒绝，不得静默退回。"""
+    for bad in (0, -1, -0.5, True, "30000"):
+        with pytest.raises(TypeError):
+            policy.url("http://127.0.0.1:1/policy", timeout_ms=bad)
+
+
+def test_policy_url_rejects_non_http_scheme():
+    """file:// 等非 HTTP 传输面必须构建期拒绝（bandit B310 的真缺陷面）。"""
+    with pytest.raises(ValueError, match="http/https"):
+        policy.url("file:///etc/passwd")
+
+
+def test_policy_url_passes_timeout_to_urlopen(monkeypatch):
+    """超时必须真正落到 urlopen（毫秒→秒），缺省 30s。"""
+    seen = {}
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _fake_urlopen(req, timeout=None):
+        seen["timeout"] = timeout
+        return _Resp()
+
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen)
+
+    assert asyncio.run(policy.url("http://127.0.0.1:1/p")()) == {"ok": True}
+    assert seen["timeout"] == 30.0
+
+    assert asyncio.run(policy.url("http://127.0.0.1:1/p", timeout_ms=2500)()) == {"ok": True}
+    assert seen["timeout"] == 2.5
